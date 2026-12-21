@@ -1,16 +1,17 @@
-"""hips don't lie: sports video seen only through circular holes at the joints.
+"""vdc: sports video turned and moved so that a joint stays at the centre of the picture.
 
     uv run python viewer.py                 # then open http://localhost:8080 (clips: the page's Add clip)
 
 The viewer is a web page (web/) that draws in the browser with WebGL. The video plays in the page and one shader
-shows it only through discs at the joints, so the disc size costs next to nothing and playback runs
-at the clip's own frame rate. This script serves the page and the clips (prepared by scripts/prepare_video.py
-into .cache/videos/: keypoints as float32, video with HTTP range requests). It also keeps the panel state in
-.cache/viewer_state.json and renders exports itself: it decodes the clip with OpenCV, draws every frame the way
-the page's shader does (render_frame) and encodes outputs/CLIP_STAMP.mp4.
+draws its whole frame, moved, scaled and turned so the tracked joint stays at the canvas centre (and, with a second
+joint, the link between the two keeps its direction on screen), at the clip's own frame rate. This script serves
+the page and the clips (prepared by scripts/prepare_video.py into .cache/videos/: keypoints as float32, video
+with HTTP range requests). It also keeps the panel state in .cache/viewer_state.json and renders exports itself:
+it decodes the clip with OpenCV, draws every frame the way the page's shader does (render_frame) and encodes
+outputs/CLIP_STAMP.mp4.
 
-Sizes are per person: each clip scales its source pixels so that the tracked person's skeleton is REF_HEIGHT px
-tall (person_heights), so one zoom and radius give people of about the same size in every clip.
+Sizes: the zoom is canvas px per source px of the clip (1: the clip's own size); two people overlaid are drawn at
+the same size.
 """
 from __future__ import annotations
 
@@ -33,6 +34,7 @@ import cv2
 import imageio.v2 as imageio
 import imageio_ffmpeg
 import numpy as np
+
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 PORT = int(os.environ.get("PORT", 8080))
@@ -58,11 +60,8 @@ HIP = len(COCO)
 TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css",
          ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg"}
 CANVAS_W, CANVAS_H = 1080, 1350
-MAX_DISCS = 128                                         # as in web/render.js
 HIPS = (11, 12)
-DISC_JOINTS = [0, 5, 6, 7, 8, 9, 10, HIP, 11, 12, 13, 14, 15, 16]   # head, arms, hip(s), legs (the panel's order)
-REF_HEIGHT = 400.0                                       # skeleton height (px) of the tracked person at zoom 1
-BONES = (((0,), (5, 6)), ((5, 6), (11, 12)), ((11,), (13,)), ((12,), (14,)), ((13,), (15,)), ((14,), (16,)))
+TRACK_JOINTS = [0, 5, 6, 7, 8, 9, 10, HIP, 11, 12, 13, 14, 15, 16]   # head, arms, hip(s), legs (the panel's order)
 
 
 def video_clips() -> list[str]:
@@ -117,30 +116,6 @@ def make_lite_copies():
             print(f"light copy of {name} failed: {e}", flush=True)
 
 
-def person_heights(uv: np.ndarray) -> list[float]:
-    """Skeleton height of each person in source px: nose to shoulders' midpoint, then to hips' midpoint, then
-    thigh and shin (the mean of left and right). Each bone is its 90th percentile length over the clip, so
-    bending and foreshortening (which only shorten a bone in 2D) hardly count. As in the page (web/main.js)."""
-    out = []
-    for p in range(uv.shape[1]):
-        lengths = []
-        for a, b in BONES:
-            d = np.linalg.norm(uv[:, p, list(a)].mean(1) - uv[:, p, list(b)].mean(1), axis=-1)
-            d = d[np.isfinite(d)]
-            lengths.append(float(np.percentile(d, 90)) if len(d) else np.nan)
-        neck, torso, thl, thr, shl, shr = lengths
-        h = neck + torso + np.nanmean([thl, thr]) + np.nanmean([shl, shr])
-        out.append(float(h) if np.isfinite(h) and h > 1 else REF_HEIGHT)
-    return out
-
-
-def scale_of(clip: dict, state: dict) -> float:
-    """Canvas px per source px at zoom 1: the tracked person's skeleton becomes REF_HEIGHT px tall."""
-    p = state.get("g_person")
-    who = clip["persons"].index(p) if p in clip["persons"] else 0
-    return REF_HEIGHT / clip["heights"][who]
-
-
 def load_video_clip(name: str) -> dict:
     """A prepared video clip: keypoints (n, P, 17, 2) of its P people, NaN where a joint or person is missing."""
     d = np.load(os.path.join(VIDEO_DIR, name + ".npz"))
@@ -152,7 +127,7 @@ def load_video_clip(name: str) -> dict:
     uv = np.concatenate([uv, hip[:, :, None]], axis=2)
     path, audio = os.path.join(VIDEO_DIR, name + ".mp4"), os.path.join(VIDEO_DIR, name + ".m4a")
     clip = dict(name=name, uv=uv, persons=[str(x) for x in d["persons"]], fps=float(d["fps"]), path=path,
-                audio=audio if os.path.exists(audio) else None, heights=person_heights(uv),
+                audio=audio if os.path.exists(audio) else None,
                 info=json.loads(str(d["info"])), **video_info(path))
     clip["n"] = min(len(uv), clip["frames"]) if clip["frames"] > 0 else len(uv)
     return clip
@@ -172,13 +147,39 @@ class Library:
             self.vids = video_clips()
             self.clips.pop(replaced, None)
 
-    def get(self, seq: str) -> dict:
+    def remove(self, name: str) -> list[str]:
+        """Delete a clip: every file named after it in VIDEO_DIR, its light copy and its downloaded section in src/
+        (names match exactly: removing `a` keeps `a_2`). Exports in outputs/ stay. Refused while it is being
+        prepared. Returns the deleted files."""
+        if PREPARES.busy(name):
+            raise ValueError(f"{name} is being prepared: cancel that first")
         with self.lock:
-            if seq not in self.clips:
-                if seq not in self.vids:
-                    raise KeyError(f"no clip {seq}")
-                self.clips[seq] = load_video_clip(seq)
-            return self.clips[seq]
+            if name not in self.vids:
+                raise KeyError(f"no clip {name}")
+            gone = []
+            for folder in (VIDEO_DIR, LITE_DIR, os.path.join(VIDEO_DIR, "src")):
+                if not os.path.isdir(folder):
+                    continue
+                for f in sorted(os.listdir(folder)):
+                    path = os.path.join(folder, f)
+                    if f.split(".", 1)[0] == name and os.path.isfile(path):
+                        os.remove(path)
+                        gone.append(os.path.relpath(path, ROOT))
+            self.clips.pop(name, None)
+            self.vids = video_clips()
+        return gone
+
+    def get(self, seq: str) -> dict:
+        """The clip, loaded again when its files changed on disk (e.g. prepare_video.py --reselect)."""
+        with self.lock:
+            if seq not in self.vids:
+                raise KeyError(f"no clip {seq}")
+            stamp = tuple(os.path.getmtime(os.path.join(VIDEO_DIR, seq + ext)) for ext in (".npz", ".mp4"))
+            got = self.clips.get(seq)
+            if got is None or got.get("_stamp") != stamp:
+                got = self.clips[seq] = load_video_clip(seq)
+                got["_stamp"] = stamp
+            return got
 
 
 # ---------------------------------------------------------------------- the picture (same as web/)
@@ -195,101 +196,110 @@ def fill_nan(a: np.ndarray) -> np.ndarray:
     return a[pick]
 
 
+def joint_series(clip: dict, state: dict, joints) -> np.ndarray:
+    """(n, 2) mean of the given joints of the tracked person in every frame, gaps filled."""
+    uv = clip["uv"]
+    who = clip["persons"].index(state.get("g_person")) if state.get("g_person") in clip["persons"] else 0
+    pts = uv[:, who, list(joints)].astype(np.float64)        # (n, k, 2)
+    ok = np.isfinite(pts).all(-1)
+    m = ok.sum(1)
+    mean = np.where(ok[..., None], pts, 0).sum(1) / np.maximum(m, 1)[:, None]
+    mean[m == 0] = np.nan
+    return fill_nan(mean)
+
+
 def anchor_of(clip: dict, state: dict) -> np.ndarray:
     """(n, 2) source point kept at the canvas centre in every frame: the tracked joint (or hips midpoint) of
     the tracked person, or their mean hips position for `fixed`."""
-    uv = clip["uv"]
-    who = clip["persons"].index(state.get("g_person")) if state.get("g_person") in clip["persons"] else 0
-
-    def series(joints) -> np.ndarray:
-        pts = uv[:, who, list(joints)].astype(np.float64)        # (n, k, 2)
-        ok = np.isfinite(pts).all(-1)
-        m = ok.sum(1)
-        mean = np.where(ok[..., None], pts, 0).sum(1) / np.maximum(m, 1)[:, None]
-        mean[m == 0] = np.nan
-        return fill_nan(mean)
-
-    hips = series(HIPS)
+    hips = joint_series(clip, state, HIPS)
     track = state.get("g_track", "hip")
     if track == "fixed":
         return np.broadcast_to(hips.mean(0), hips.shape).copy()
     if track in JOINTS:
-        return series([JOINTS.index(track)])
+        return joint_series(clip, state, [JOINTS.index(track)])
     return hips
 
 
-def ease(x):
-    """Smoothstep: x in [0, 1] -> 0 … 1, no overshoot. As in web/main.js ease."""
-    x = np.clip(np.asarray(x, np.float64), 0, 1)
-    return x * x * (3 - 2 * x)
+def aligning(state: dict) -> bool:
+    """A second joint (g_align) is set and can be used: a tracked joint that is not it. As in web/main.js."""
+    align, track = state.get("g_align", "off"), state.get("g_track", "hip")
+    return align in JOINTS and track != "fixed" and align != track
 
 
-def switch_frame(clip: dict, state: dict) -> int:
-    """The clip's switch frame (g_switch_frames[clip]; default 2/3 of the clip)."""
-    f = (state.get("g_switch_frames") or {}).get(clip["name"])
-    return int(f) if isinstance(f, (int, float)) else int(round(clip["n"] * 2 / 3))
+def align_points(clip: dict, state: dict) -> np.ndarray | None:
+    """(n, 2) the second joint (g_align) of the tracked person in every frame, gaps filled; None without one."""
+    return joint_series(clip, state, [JOINTS.index(state["g_align"])]) if aligning(state) else None
 
 
-def switch_weight(t, state: dict, clip: dict):
-    """The one change of the piece: 0 before the switch frame, 1 after, eased (smoothstep) over g_ramp seconds from
-    there (0 s: a cut). t: seconds of the clip (a number or an array). The disc radius goes from g_radius to
-    g_radius2 with it, and the sound band opens to the whole audible range. As in web/main.js switchWeight."""
-    ts, dur = switch_frame(clip, state) / clip["fps"], float(state.get("g_ramp", 0.8))
-    t = np.asarray(t, np.float64)
-    if dur <= 0:
-        return (t >= ts).astype(np.float64)
-    return ease((t - ts) / dur)
+def rotation_of(clip: dict, state: dict, anchor: np.ndarray) -> np.ndarray:
+    """(n,) rotation of the picture (radians, clockwise on screen) in every frame. With g_align a joint, the link
+    from the tracked joint to it keeps one direction on screen: g_align_angle degrees clockwise from straight up. Frames where the direction is unknown hold the nearest known one. Zeros when
+    off, when tracking is `fixed`, or when g_align is the tracked joint. As in web/main.js rotationOf."""
+    n, b = len(anchor), align_points(clip, state)
+    if b is None or not n:
+        return np.zeros(n)
+    d = b - anchor
+    length = np.linalg.norm(d, axis=1, keepdims=True)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        u = np.where(length > 1e-3, d / length, np.nan)        # unit direction; none where the two coincide
+    u = fill_nan(u)
+    if not np.isfinite(u).all() or not (np.abs(u).sum(1) > 0).any():
+        return np.zeros(n)
+    target = math.radians(float(state.get("g_align_angle", 0)) - 90)    # 0° = up on screen (y down: -90°)
+    return target - np.arctan2(u[:, 1], u[:, 0])
 
 
-def discs_of(clip: dict, state: dict, i: int, anchor: np.ndarray) -> np.ndarray:
-    """(m, 3) discs of frame i: centre x, centre y, radius in canvas px (the radius is in px of the person
-    scaled to REF_HEIGHT, so it scales with the zoom)."""
-    uv, z = clip["uv"], float(state["g_zoom"]) * scale_of(clip, state)
-    ax, ay = anchor[i]
-    solo = state.get("g_solo") and state.get("g_person") in clip["persons"]
-    w = float(switch_weight(i / clip["fps"], state, clip))
-    radius = float(state["g_radius"]) + (float(state.get("g_radius2", state["g_radius"])) - float(state["g_radius"])) * w
-    out = []
-    for p, name in enumerate(clip["persons"]):
-        if solo and name != state["g_person"]:
-            continue
-        for j in DISC_JOINTS:
-            x, y = uv[i, p, j]
-            if not state.get(f"g_joint_{JOINTS[j]}") or not (np.isfinite(x) and np.isfinite(y)):
-                continue
-            r = max(radius * float(state["g_zoom"]), 0.5)
-            out.append((CANVAS_W / 2 + z * (x - ax), CANVAS_H / 2 + z * (y - ay), r))
-    return np.array(out[:MAX_DISCS], np.float32).reshape(-1, 3)
+def views_of(clip: dict, state: dict) -> list[dict]:
+    """The views drawn, each the whole frame placed by one person: { state (g_person and g_align_angle set to its
+    person's), cy (the row its tracked joint is held at, at the canvas's centre column) }. g_person at the canvas
+    centre, or (g_split, two people or more) the person farther away (higher in the picture: mean hip y) at the
+    centre of the upper half with g_align_angle and the nearer one at the centre of the lower half with
+    g_align_angle2, unless g_split_top / g_split_bottom name them. As in web/main.js viewPeople."""
+    persons = clip["persons"]
+    if not (state.get("g_split") and len(persons) > 1):
+        return [dict(state=state, cy=CANVAS_H / 2)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        hip_y = [float(np.nan_to_num(np.nanmean(clip["uv"][:, p, HIP, 1]))) for p in range(len(persons))]
+    by_depth = sorted(range(len(persons)), key=lambda p: hip_y[p])           # far (higher) first
+    top = persons.index(state["g_split_top"]) if state.get("g_split_top") in persons else by_depth[0]
+    bottom = (persons.index(state["g_split_bottom"]) if state.get("g_split_bottom") in persons
+              else next(p for p in reversed(by_depth) if p != top))
+    lower = {**state, "g_person": persons[bottom], "g_align_angle": state.get("g_align_angle2", 0)}
+    up, down = CANVAS_H / 4, 3 * CANVAS_H / 4                   # the centres of the halves
+    return [dict(state={**state, "g_person": persons[top]}, cy=up), dict(state=lower, cy=down)]
 
 
-def render_frame(rgb: np.ndarray, discs: np.ndarray, zoom: float, offset) -> np.ndarray:
-    """The page's composite shader on the CPU: canvas = zoom * source + offset, pixel centres at integers,
-    bilinear sampling with the edge repeated, each disc covering clamp(r - d + 0.5, 0, 1) and their union
-    1 - prod(1 - a); then mix(black, video, a)."""
-    src = rgb
-    keep = np.ones((CANVAS_H, CANVAS_W), np.float32)
-    for cx, cy, r in discs:
-        x0, x1 = max(int(math.floor(cx - r - 1)), 0), min(int(math.ceil(cx + r + 1)) + 1, CANVAS_W)
-        y0, y1 = max(int(math.floor(cy - r - 1)), 0), min(int(math.ceil(cy + r + 1)) + 1, CANVAS_H)
-        if x0 >= x1 or y0 >= y1:
-            continue
-        dx = np.arange(x0, x1, dtype=np.float32) - cx
-        dy = np.arange(y0, y1, dtype=np.float32)[:, None] - cy
-        keep[y0:y1, x0:x1] *= 1 - np.clip(r - np.sqrt(dx * dx + dy * dy) + 0.5, 0, 1)
-    a = 1 - keep
-    out = np.zeros((CANVAS_H, CANVAS_W, 3), np.float32)      # the background is black
-    ys, xs = np.nonzero(a > 0)
-    if len(ys):                                   # sample the video only over the discs' bounding box
-        y0, y1, x0, x1 = int(ys.min()), int(ys.max()) + 1, int(xs.min()), int(xs.max()) + 1
-        m = np.float32([[zoom, 0, offset[0] - x0], [0, zoom, offset[1] - y0]])
-        warped = cv2.warpAffine(src, m, (x1 - x0, y1 - y0), flags=cv2.INTER_LINEAR,
-                                borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
-        box = out[y0:y1, x0:x1]
-        box += (warped - box) * a[y0:y1, x0:x1, None]
-    return np.rint(out).astype(np.uint8)
+def render_frame(rgb: np.ndarray, zoom: float, offset, rot: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
+    """One view of the page's frame shader on the CPU: the whole frame at canvas = zoom * R(rot) source + offset
+    (R turns clockwise on screen), pixel centres at integers, bilinear sampling; the frame covers source px
+    [-0.5, w - 0.5] x [-0.5, h - 0.5], its edge antialiased over one canvas px. Returns the colour times that coverage (float32, 0-255; black outside) and the coverage (overlay: overlay_views)."""
+    h, w = rgb.shape[:2]
+    c, s = zoom * math.cos(rot), zoom * math.sin(rot)
+    m = np.float32([[c, -s, offset[0]], [s, c, offset[1]]])
+    warped = cv2.warpAffine(rgb, m, (CANVAS_W, CANVAS_H), flags=cv2.INTER_LINEAR,
+                            borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
+    # coverage: the signed distance of each canvas pixel's source position to the frame's edge
+    px = np.arange(CANVAS_W, dtype=np.float32)[None, :] - np.float32(offset[0])
+    py = np.arange(CANVAS_H, dtype=np.float32)[:, None] - np.float32(offset[1])
+    sx = (c * px + s * py) / np.float32(zoom * zoom)                # (zoom R)^-1 = R^T / zoom
+    sy = (-s * px + c * py) / np.float32(zoom * zoom)
+    qx = np.abs(sx - (w - 1) / 2) - w / 2
+    qy = np.abs(sy - (h - 1) / 2) - h / 2
+    sd = np.hypot(np.maximum(qx, 0), np.maximum(qy, 0)) + np.minimum(np.maximum(qx, qy), 0)
+    a = np.clip(0.5 - sd * zoom, 0, 1)
+    return warped * a[..., None], a
 
 
-# ---------------------------------------------------------------------- the sound (same as web/sound.js)
+def overlay_views(parts) -> np.ndarray:
+    """Views overlaid as the page's shader does: their sum over max(total coverage, 1), the mean where they
+    overlap."""
+    total = sum(p for p, _ in parts)
+    cover = sum(a for _, a in parts)
+    return total / np.maximum(cover, 1)[..., None]
+
+
+# ---------------------------------------------------------------------- the sound (as in web/sound.js)
 SR = 48000
 
 
@@ -300,62 +310,22 @@ def decode_audio(path: str) -> np.ndarray:
     return np.frombuffer(out, np.float32).reshape(-1, 2).copy()
 
 
-FULL = (20.0, 20000.0)                  # the whole audible range the band opens to at the switch
+def trim_of(clip: dict, state: dict) -> tuple[int, int]:
+    """The clip's trim: its first and last frame, both kept (g_trim_in / g_trim_out[clip]; default the whole clip).
+    As in web/main.js trimOf."""
+    n = clip["n"]
+    a = (state.get("g_trim_in") or {}).get(clip["name"])
+    b = (state.get("g_trim_out") or {}).get(clip["name"])
+    first = min(max(int(a), 0), n - 1) if isinstance(a, (int, float)) else 0
+    last = min(max(int(b), first), n - 1) if isinstance(b, (int, float)) else n - 1
+    return first, last
 
 
-def band_of(state: dict) -> tuple[float, float]:
-    """(low, high) edges in Hz of the band before the switch: centre g_f1, width g_w1 octaves."""
-    f, w = float(state.get("g_f1", 150)), float(state.get("g_w1", 0.5))
-    return f * 2 ** (-w / 2), f * 2 ** (w / 2)
-
-
-def edges_at(state: dict, w: float, nyq: float) -> tuple[float, float]:
-    """The band's edges at switch weight w: each edge moves in log frequency from where it is to 20 Hz / 20 kHz.
-    As in web/sound.js edgesAt."""
-    f = [2 ** (math.log2(a) + (math.log2(b) - math.log2(a)) * w) for a, b in zip(band_of(state), FULL)]
-    return tuple(min(max(v, 10.0), nyq * 0.95) for v in f)
-
-
-def biquad(kind: str, f: float, sr: float) -> list[float]:
-    """Web Audio's BiquadFilterNode lowpass / highpass with Q = -3.0103 dB (Butterworth): the RBJ cookbook."""
-    w0 = 2 * math.pi * f / sr
-    al, c = math.sin(w0) / (2 * math.sqrt(0.5)), math.cos(w0)
-    b = [(1 - c) / 2, 1 - c, (1 - c) / 2] if kind == "lowpass" else [(1 + c) / 2, -(1 + c), (1 + c) / 2]
-    a0 = 1 + al
-    return [b[0] / a0, b[1] / a0, b[2] / a0, 1.0, -2 * c / a0, (1 - al) / a0]
-
-
-def band_sos(lo: float, hi: float, sr: float) -> np.ndarray:
-    """The band: two high-passes at lo, two low-passes at hi (Linkwitz–Riley slopes)."""
-    return np.array([biquad("highpass", lo, sr)] * 2 + [biquad("lowpass", hi, sr)] * 2)
-
-
-def sound_of(clip: dict, state: dict) -> np.ndarray:
-    """The clip's sound through one band that opens to the whole range at the switch, on the same eased curve as the
-    radius: the filters are updated every 128 samples through the change. The gain goes from g_gain dB to
-    g_gain2 dB on the same curve. Scaled down only if it would clip."""
-    from scipy.signal import sosfilt
+def sound_of(clip: dict, first: int = 0, last: int | None = None) -> np.ndarray:
+    """The clip's own sound over frames first..last (default: the whole clip)."""
     x = decode_audio(clip["audio"])
-    x = x[:int(round(clip["n"] / clip["fps"] * SR))]
-    n, nyq = len(x), SR / 2
-    w = switch_weight(np.arange(n) / SR, state, clip)
-    ts = switch_frame(clip, state) / clip["fps"]
-    i0 = min(max(int(round(ts * SR)), 0), n)
-    dur = max(float(state.get("g_ramp", 0.8)), 0.0)
-    i1 = min(max(int(round((ts + dur) * SR)), i0), n)
-    y = np.zeros_like(x)
-    zi = np.zeros((4, 2, 2))
-    spans = [(0, i0, 0.0)] + [(a, min(a + 128, i1), None) for a in range(i0, i1, 128)] + [(i1, n, 1.0)]
-    for a, b, wb in spans:
-        if b <= a:
-            continue
-        wv = float(w[(a + b) // 2]) if wb is None else wb
-        lo, hi = edges_at(state, wv, nyq)
-        y[a:b], zi = sosfilt(band_sos(lo, hi, SR), x[a:b], axis=0, zi=zi)
-    g0, g1 = float(state.get("g_gain", 12)), float(state.get("g_gain2", 0))
-    y *= (10 ** ((g0 + (g1 - g0) * w) / 20))[:, None].astype(np.float32)
-    peak = float(np.abs(y).max()) if len(y) else 0.0
-    return y / peak * 0.98 if peak > 0.98 else y
+    last = clip["n"] - 1 if last is None else last
+    return x[int(round(first / clip["fps"] * SR)):int(round((last + 1) / clip["fps"] * SR))]
 
 
 def add_sound(video: str, sound: np.ndarray):
@@ -369,8 +339,9 @@ def add_sound(video: str, sound: np.ndarray):
 
 
 class Exports:
-    """Exports rendered here, each in a background thread: every `step`-th frame of the clip, decoded in order,
-    drawn by render_frame and encoded to H.264. The page polls the progress."""
+    """Exports rendered here, each in a background thread: the clip decoded in order, its frames at the chosen
+    frame rate drawn by render_frame (and blended into the long exposure), every `step`-th frame written to H.264.
+    The page polls the progress."""
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -383,45 +354,67 @@ class Exports:
         stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
         name = "".join(c if c.isalnum() or c in "-_" else "_" for c in str(req["clip"]))
         path = os.path.join(OUT_DIR, f"{name}_{stamp}.mp4")
-        n = clip["n"]
+        first, last = trim_of(clip, state)
         step = max(1, round(clip["fps"] / 30))                  # 50 fps -> every 2nd frame at 25 fps
-        job = dict(path=path, file=os.path.basename(path), total=len(range(0, n, step)), frames=0,
+        job = dict(path=path, file=os.path.basename(path), total=len(range(first, last + 1, step)), frames=0,
                    done=False, error=None, t0=time.time())
         with self.lock:
             eid = f"{stamp}_{len(self.jobs)}"
             self.jobs[eid] = job
-        threading.Thread(target=self._run, args=(job, clip, state, n, step), daemon=True).start()
+        threading.Thread(target=self._run, args=(job, clip, state, first, last, step), daemon=True).start()
         return dict(id=eid, file=job["file"], total=job["total"])
 
-    def _run(self, job: dict, clip: dict, state: dict, n: int, step: int):
+    def _run(self, job: dict, clip: dict, state: dict, first: int, last: int, step: int):
+        """The trim's frames first..last (decoded in order from the clip's start). Frames are taken at g_fps (at most the clip's own; a frame in a period already taken is skipped and the
+        one before is held), each blended into the long exposure when on (weight 1 - exp(-1 / (trail s * fps))),
+        and every `step`-th frame from first is written. As in web/main.js draw."""
         writer = None
         try:
-            anchor = anchor_of(clip, state)
-            k = scale_of(clip, state)
-            z = float(state["g_zoom"]) * k
-            fps = clip["fps"] / step
-            writer = imageio.get_writer(job["path"], fps=fps, codec="libx264", quality=8, macro_block_size=1)
+            views = views_of(clip, state)
+            for v in views:
+                v["anchor"] = anchor_of(clip, v["state"])
+                v["rots"] = rotation_of(clip, v["state"], v["anchor"])
+                v["z"] = float(state["g_zoom"])                # canvas px per source px, the same for all
+            fps = min(float(state.get("g_fps", 60)), clip["fps"])
+            trail = bool(state.get("g_trail"))
+            alpha = 1 - math.exp(-1 / (max(float(state.get("g_trail_s", 0.5)), 1e-3) * fps)) if trail else 1.0
+            writer = imageio.get_writer(job["path"], fps=clip["fps"] / step, codec="libx264", quality=8,
+                                        macro_block_size=1)
             cap = cv2.VideoCapture(clip["path"])
-            for i in range(n):
-                if i % step:
+            acc, taken = None, -1
+            for i in range(first):                            # up to the trim: skipped
+                if not cap.grab():
+                    break
+            for i in range(first, last + 1):
+                sample = math.floor(i * fps / clip["fps"] + 1e-9)
+                if sample == taken:                            # held: this frame is not shown
                     if not cap.grab():
                         break
-                    continue
-                ok, bgr = cap.read()
-                if not ok:
-                    break
-                f = min(i, len(anchor) - 1)
-                offset = (CANVAS_W / 2 - z * anchor[f, 0], CANVAS_H / 2 - z * anchor[f, 1])
-                img = render_frame(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), discs_of(clip, state, f, anchor), z,
-                                   offset)
-                writer.append_data(img)
-                job["frames"] += 1
+                else:
+                    ok, bgr = cap.read()
+                    if not ok:
+                        break
+                    taken = sample
+                    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                    parts = []
+                    for v in views:                            # canvas = z R (source - anchor) + the view's centre
+                        f = min(i, len(v["anchor"]) - 1)
+                        rot, z = float(v["rots"][f]), v["z"]
+                        c, s = math.cos(rot), math.sin(rot)
+                        ax, ay = v["anchor"][f]
+                        offset = (CANVAS_W / 2 - z * (c * ax - s * ay), v["cy"] - z * (s * ax + c * ay))
+                        parts.append(render_frame(rgb, z, offset, rot))
+                    img = overlay_views(parts)
+                    acc = img if acc is None or alpha >= 1 else acc + (img - acc) * np.float32(alpha)
+                if (i - first) % step == 0:
+                    writer.append_data(np.rint(acc).astype(np.uint8))
+                    job["frames"] += 1
             cap.release()
             writer.close()
             writer = None
             if clip["audio"] and state.get("g_sound", True):
                 job["stage"] = "sound"
-                add_sound(job["path"], sound_of(clip, state))
+                add_sound(job["path"], sound_of(clip, first, last))
         except Exception as e:                                                   # noqa: BLE001
             job["error"] = f"{type(e).__name__}: {e}"
         finally:
@@ -504,6 +497,11 @@ class Prepares:
         if job["t0"] and job["seconds"] is None:
             out["seconds"] = time.time() - job["t0"]
         return out
+
+    def busy(self, name: str) -> bool:
+        """A clip of this name is queued or being prepared."""
+        with self.lock:
+            return any(j["name"] == name and j["state"] in ("queued", "running") for j in self.jobs)
 
     def list(self) -> list[dict]:
         with self.lock:
@@ -655,7 +653,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if url.path == "/api/clips":
                 LIB.rescan()
-                return self._json(dict(clips=LIB.vids, joints=JOINTS, discs=DISC_JOINTS))
+                return self._json(dict(clips=LIB.vids, joints=JOINTS, track=TRACK_JOINTS))
             if url.path == "/api/prepare/list":
                 return self._json(dict(jobs=PREPARES.list()))
             if url.path == "/api/state":
@@ -679,7 +677,7 @@ class Handler(BaseHTTPRequestHandler):
                 ver = f"{max(os.path.getmtime(f) for f in files):.0f}{'l' if lite else ''}"
                 return self._json(dict(fps=got["fps"], n=len(got["uv"]), frames=got["frames"],
                                        video_fps=got["video_fps"], size=got["size"], persons=got["persons"],
-                                       heights=got["heights"], ref_height=REF_HEIGHT, info=got["info"],
+                                       info=got["info"],
                                        has_audio=bool(got["audio"]), ver=ver, lite=lite))
             name = "index.html" if url.path in ("/", "") else url.path.lstrip("/")
             path = os.path.realpath(os.path.join(WEB_DIR, name))
@@ -707,6 +705,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(dict(ok=True))
             if url.path == "/api/export/start":
                 return self._json(EXPORTS.start(json.loads(body)))
+            if url.path == "/api/clip/remove":
+                gone = LIB.remove(str(json.loads(body).get("name", "")))
+                return self._json(dict(removed=gone, clips=LIB.vids))
             if url.path == "/api/prepare/add":
                 return self._json(PREPARES.add(json.loads(body)))
             if url.path == "/api/prepare/cancel":

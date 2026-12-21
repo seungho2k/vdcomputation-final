@@ -35,15 +35,26 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
 #bar button:hover { background: var(--field); }
 #scrub { position: relative; flex: 1; min-width: 0; display: flex; align-items: center; }
 #scrub input { width: 100%; margin: 0; accent-color: var(--accent); }
-#tick {                                                /* where the switch starts */
-  position: absolute; top: 50%; width: 2px; height: 12px; margin: -6px 0 0 -1px; background: #ffd43b;
-  pointer-events: none; opacity: 0.8;
+/* the trim: the frames outside it dimmed, a [ at its first frame and a ] at its last (x as the range's thumb:
+   7px in from each end) */
+#scrub .shade { position: absolute; top: 2px; bottom: 2px; background: rgba(0, 0, 0, 0.7); pointer-events: none; }
+#shadeIn { left: 0; }
+#shadeOut { right: 0; }
+#scrub .handle {
+  position: absolute; top: 1px; bottom: 1px; width: 7px; z-index: 1; cursor: ew-resize; touch-action: none;
+  border: 2px solid #e9ecef;
 }
-#tick[hidden] { display: none; }
+#scrub .handle::after { content: ''; position: absolute; inset: -1px -5px; }   /* a wider grip */
+#trimIn { margin-left: -7px; border-right: 0; border-radius: 3px 0 0 3px; }
+#trimOut { border-left: 0; border-radius: 0 3px 3px 0; }
+#scrub .handle:hover, #scrub .handle.drag { border-color: var(--accent); }
+#scrub[data-off] .shade, #scrub[data-off] .handle { display: none; }
 #count { flex: none; min-width: 64px; text-align: right; font-variant-numeric: tabular-nums; }
 #frame canvas { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 1; background: #000; }
 /* a 1px grey line around the picture, outside it (not in fullscreen, not in exports) */
 #frame canvas { outline: 1px solid #1a1a1a; }
+/* the tracked points: a transparent layer over the picture, clicks go through to it */
+#frame canvas#points { z-index: 2; background: none; outline: none; pointer-events: none; }
 #frame:fullscreen canvas { outline: none; }
 #frame:-webkit-full-screen canvas { outline: none; }
 /* the video plays well inside the canvas's box, fully covered (on screen, so browsers keep decoding it) */
@@ -104,6 +115,5 @@ button:disabled { opacity: 0.5; cursor: default; }
                    white-space: nowrap; }
 .checkgrid label.span { grid-column: 1 / -1; }
 .checkgrid input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
-/* the sound band graph (web/bandgraph.js) */
-canvas.bandgraph { display: block; width: 100%; height: 150px; border: 1px solid var(--line); border-radius: 4px;
-                   touch-action: none; }
+button.danger { background: none; color: #ff8787; border: 1px solid #5c2b2b; }
+button.danger:hover { background: #2b1414; }

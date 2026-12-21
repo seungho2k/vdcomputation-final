@@ -139,6 +139,9 @@ def main():
     ap.add_argument("--names", default=None,
                     help="comma-separated names of the people, in their left-to-right order in the first frame where "
                          "all are seen (default: left,right for two people)")
+    ap.add_argument("--upper", action="store_true",
+                    help="close-ups: pick people by their upper body (nose, shoulders, elbows, wrists) instead of "
+                         "shoulders, hips and legs, which such shots leave out (track nose or a shoulder then)")
     ap.add_argument("--reselect", action="store_true", help="reuse NAME.raw.pkl: selection and cleaning only")
     ap.add_argument("--credit", default="", help="source / licence note stored with the clip")
     ap.add_argument("--devices", default=None,
@@ -194,7 +197,9 @@ def main():
         pickle.dump(meta, open(base + ".raw.pkl", "wb"))
     link = json.loads(a.link) if a.link else meta.get("link")
 
-    uv, sc = vp.select(raw, people=a.people)
+    cuts = vp.shot_cuts(base + ".mp4")                  # the clip's frames, as raw: a new shot chooses afresh
+    uv, sc = vp.select(raw, people=a.people, body_joints=vp.UPPER if a.upper else vp.BODY, cuts=cuts,
+                       reacquire=int(round(fps)))
     found = np.isfinite(uv[..., 0, 0])
     uv, present = vp.clean(uv, sc, fps)
     if a.names:
@@ -203,7 +208,9 @@ def main():
             sys.exit(f"--names needs {a.people} names")
     else:
         names = ("left", "right") if a.people == 2 else tuple(f"person {k + 1}" for k in range(a.people))
-    np.savez_compressed(base + ".npz", uv=uv, score=sc, present=present, found=found, fps=fps,
+    if cuts:
+        print(f"camera cuts at frames {cuts}: the people are chosen again at each", flush=True)
+    np.savez_compressed(base + ".npz", uv=uv, score=sc, present=present, found=found, fps=fps, cuts=np.array(cuts, int),
                         persons=np.array(names), info=json.dumps(dict(
                             source=meta["source"], start_frame=i0, models=meta["models"],
                             credit=a.credit or meta.get("credit", ""), link=link)))

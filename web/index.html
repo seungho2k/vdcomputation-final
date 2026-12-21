@@ -3,21 +3,29 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>hips don't lie</title>
+<title>vdc</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <main id="stage">
   <div id="column">
     <div id="frame">
-      <!-- the video plays under the (opaque) canvas, which shows it only through the discs -->
+      <!-- the video plays under the (opaque) canvas, which draws its frames -->
       <video id="video" muted playsinline preload="auto"></video>
       <canvas id="view" width="1080" height="1350"></canvas>
+      <!-- the tracked points over the picture (the page only: exports never draw them) -->
+      <canvas id="points" width="1080" height="1350"></canvas>
     </div>
-    <!-- the playback bar: play / pause, the frames (a tick at the switch), the frame number, fullscreen -->
+    <!-- the playback bar: play / pause, the frames ([ ] the trim, dimmed outside it), the frame number,
+         fullscreen -->
     <div id="bar">
       <button id="play" title="Play / pause (Space)">▶</button>
-      <div id="scrub"><input id="seek" type="range" min="0" max="1" step="1" value="0"><i id="tick"></i></div>
+      <div id="scrub" data-off>
+        <input id="seek" type="range" min="0" max="1" step="1" value="0">
+        <i id="shadeIn" class="shade"></i><i id="shadeOut" class="shade"></i>
+        <b id="trimIn" class="handle" title="Trim start: drag (the frame shows as you go); I sets it at the frame on screen; double-click: the whole clip"></b>
+        <b id="trimOut" class="handle" title="Trim end: drag (the frame shows as you go); O sets it at the frame on screen; double-click: the whole clip"></b>
+      </div>
       <span id="count">0 / 0</span>
       <button id="full" title="Fullscreen (F; Esc or a double-click on the picture leaves it)">⛶</button>
     </div>

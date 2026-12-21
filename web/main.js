@@ -1,23 +1,30 @@
-// The viewer: the clip plays in a <video> element and render.js shows it only through
-// discs at the joints. This file holds the panels (clip and export top left, the rest on the right), the
-// playback bar under the picture, clip loading and export. The background is black.
+// The viewer: the clip plays in a <video> element and render.js draws its whole frame on the canvas, moved,
+// scaled and turned so the tracked joint stays at the canvas centre (and, with a second joint, the link between
+// the two keeps its direction on screen). This file holds the panels (clip and export top left, the rest on the
+// right), the playback bar under the picture, clip loading and export. The background is black.
 //
 // Frame sync: requestVideoFrameCallback reports the presentation time of each frame the browser shows; the
 // frame index is that time times the video's frame rate (constant frame rate, first frame at 0), and that
 // frame's keypoints are drawn with it. Seeking to frame i asks for the middle of its display interval.
 //
-// Sizes: the server measures each person's skeleton height in the clip (viewer.py person_heights), and the clip's
-// source pixels are scaled so the tracked person is ref_height (400) px tall at zoom 1. Zoom and radius
-// therefore mean the same body size in every clip; the radius is in px of that scaled person.
-import { DiscRenderer } from './render.js';
+// Sizes: the zoom is canvas px per source px of the clip (1: the clip's own size); two people overlaid are drawn at
+// the same size.
+import { FrameRenderer } from './render.js';
 import { Panel } from './panel.js';
 import { Sound } from './sound.js';
-import { BandGraph } from './bandgraph.js';
 
-const W = 1080, H = 1350, CX = W / 2, CY = H / 2;
-const NOSE = 0, HIPS = [11, 12];
+// the canvas: the export's 1080x1350, or in fullscreen the whole screen (setCanvasSize); the picture keeps the
+// export's scale relative to the height (SCALE: canvas px per export px), so fullscreen shows more at the sides
+const EXPORT_W = 1080, EXPORT_H = 1350;
+let W = EXPORT_W, H = EXPORT_H, CX = W / 2, CY = H / 2, SCALE = 1;
+const HIPS = [11, 12];
 const video = document.getElementById('video');
 const canvas = document.getElementById('view');
+const pointsCanvas = document.getElementById('points');   // the tracked points (not exported)
+const pctx = pointsCanvas.getContext('2d');
+// COCO-17 bones, drawn thin between the joints of the tracked points
+const BONES = [[5, 6], [5, 7], [7, 9], [6, 8], [8, 10], [5, 11], [6, 12], [11, 12], [11, 13], [13, 15], [12, 14],
+               [14, 16], [0, 1], [0, 2], [1, 3], [2, 4]];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
 
@@ -38,24 +45,36 @@ async function postJSON(url, body) {
 const lib = await getJSON('/api/clips');
 // COCO-17 and `hip` (the midpoint of the two hips, added by the server), which stands for both hips
 const COCO = lib.joints, J = COCO.length;
-const DISC_JOINTS = lib.discs;                         // head, arms, hip, legs
-const JKEY = COCO.map((name) => `g_joint_${name}`);
+const TRACK_JOINTS = lib.track;                       // head, arms, hip, legs (the panel's order)
 const SEQS = lib.clips;
 
 const DEFAULTS = {
   g_seq: SEQS.includes('tt_best_rally') ? 'tt_best_rally' : SEQS[0],
-  g_radius: 40, g_radius2: 120, g_zoom: 2,
-  g_switch_frames: {}, g_ramp: 0.8,
-  g_track: 'hip', g_person: '', g_solo: false,
-  g_sound: true, g_f1: 150, g_w1: 0.5, g_gain: 12, g_gain2: 0,
-  ...Object.fromEntries(DISC_JOINTS.map((j) => [JKEY[j], !['left_hip', 'right_hip'].includes(COCO[j])])),
+  g_zoom: 1,
+  g_track: 'hip', g_align: 'off', g_align_angle: 0, g_align_angle2: 0, g_person: '',
+  g_split: false, g_split_top: 'auto', g_split_bottom: 'auto',
+  g_trim_in: {}, g_trim_out: {},                      // per clip: the first and last frame played and exported
+  g_tracking: {},                                     // per clip: its Tracking settings (TRACKING_KEYS)
+  g_trail: false, g_trail_s: 0.5,
+  g_fps: 60,
+  g_sound: true,
+  g_points: false,                                    // the tracked points over the picture (page only)
 };
 const RANGES = {
-  g_radius: [20, 160], g_radius2: [20, 160], g_ramp: [0, 3], g_zoom: [0.5, 6],
-  g_f1: [20, 20000], g_w1: [0.05, 6],
-  g_gain: [-24, 40], g_gain2: [-24, 24],
+  g_zoom: [0.1, 6], g_align_angle: [-180, 180], g_align_angle2: [-180, 180], g_trail_s: [0.05, 5], g_fps: [1, 60]
 };
+// the Tracking panel's settings: kept per clip in g_tracking[clip] and copied to the flat keys (which the
+// drawing and the export read) when a clip is loaded
+const TRACKING_KEYS = ['g_zoom', 'g_track', 'g_align', 'g_align_angle', 'g_align_angle2', 'g_person', 'g_split',
+                       'g_split_top', 'g_split_bottom'];
 const S = { ...DEFAULTS };
+
+/** v as a valid value of setting k (null: not one). */
+function validValue(k, v) {
+  const d = DEFAULTS[k];
+  if (typeof d === 'number') return Number.isFinite(v) ? clamp(v, ...RANGES[k]) : null;
+  return typeof v === typeof d ? v : null;
+}
 {
   const saved = await getJSON('/api/state').catch(() => ({}));
   for (const [k, d] of Object.entries(DEFAULTS)) {
@@ -63,32 +82,48 @@ const S = { ...DEFAULTS };
     if (typeof d === 'number' && Number.isFinite(v)) S[k] = clamp(v, ...RANGES[k]);
     else if (typeof d === 'boolean' && typeof v === 'boolean') S[k] = v;
     else if (typeof d === 'string' && typeof v === 'string') S[k] = v;
-    else if (d && typeof d === 'object' && !Array.isArray(d) && v && typeof v === 'object') {
-      S[k] = Object.fromEntries(Object.entries(v).filter(([, x]) => Number.isFinite(x)));   // per clip
+    else if (k === 'g_tracking') {
+      if (v && typeof v === 'object') {
+        S[k] = Object.fromEntries(Object.entries(v).filter(([, t]) => t && typeof t === 'object'));
+      }
+    } else if (typeof d === 'object' && v && typeof v === 'object' && !Array.isArray(v)) {
+      S[k] = Object.fromEntries(Object.entries(v).filter(([, x]) => Number.isFinite(x)));
     }
   }
   if (!SEQS.includes(S.g_seq)) S.g_seq = DEFAULTS.g_seq;
   if (!trackOptions().includes(S.g_track)) S.g_track = trackOptions()[0];
+  if (!alignOptions().includes(S.g_align)) S.g_align = 'off';
+  if (!S.g_tracking[S.g_seq]) storeTracking();         // the settings from before they were kept per clip
 }
 
-/** What can be tracked: the joints that have a disc, or `fixed`. */
+/** Keep the Tracking settings shown as the current clip's. */
+function storeTracking() {
+  S.g_tracking = { ...S.g_tracking, [S.g_seq]: Object.fromEntries(TRACKING_KEYS.map((k) => [k, S[k]])) };
+}
+
+/** The Tracking settings kept for clip seq (the defaults for a clip without them) onto the flat keys. */
+function restoreTracking(seq) {
+  const kept = S.g_tracking[seq] ?? {};
+  for (const k of TRACKING_KEYS) S[k] = validValue(k, kept[k]) ?? DEFAULTS[k];
+  if (!trackOptions().includes(S.g_track)) S.g_track = trackOptions()[0];
+  if (!alignOptions().includes(S.g_align)) S.g_align = 'off';
+}
+
+/** The clip's trim [first, last] frame, both kept (default: the whole clip). As in viewer.py trim_of. */
+function trimOf(c) {
+  const a = S.g_trim_in[c.seq], b = S.g_trim_out[c.seq];
+  const first = clamp(Number.isFinite(a) ? Math.trunc(a) : 0, 0, c.n - 1);
+  return [first, clamp(Number.isFinite(b) ? Math.trunc(b) : c.n - 1, first, c.n - 1)];
+}
+
+/** What can be tracked: a joint, or `fixed`. */
 function trackOptions() {
-  return [...DISC_JOINTS.filter((j) => S[JKEY[j]]).map((j) => COCO[j]), 'fixed'];
+  return [...TRACK_JOINTS.map((j) => COCO[j]), 'fixed'];
 }
 
-/** Smoothstep: x in [0, 1] -> 0 … 1, no overshoot. As in viewer.py ease. */
-const ease = (x) => (x <= 0 ? 0 : x >= 1 ? 1 : x * x * (3 - 2 * x));
-
-/** The clip's switch frame (default: 2/3 of the clip). */
-const switchFrame = (c) => (Number.isFinite(S.g_switch_frames[c.seq]) ? S.g_switch_frames[c.seq] : Math.round(c.n * 2 / 3));
-
-/** The one change of the piece: 0 before the clip's switch frame, 1 after, eased (smoothstep) over g_ramp
- *  seconds (0: a cut). The radius goes g_radius -> g_radius2 and the sound band opens to the whole range with it.
- *  As in viewer.py switch_weight. */
-function switchWeight(t, c = clip) {
-  const ts = switchFrame(c) / c.fps;
-  if (S.g_ramp <= 0) return t >= ts ? 1 : 0;
-  return ease((t - ts) / S.g_ramp);
+/** What can set the rotation: `off`, or a joint. */
+function alignOptions() {
+  return ['off', ...TRACK_JOINTS.map((j) => COCO[j])];
 }
 
 let saveTimer = 0;
@@ -100,6 +135,7 @@ window.addEventListener('pagehide', () => navigator.sendBeacon('/api/state', JSO
 
 function set(key, value, after) {
   S[key] = value;
+  if (TRACKING_KEYS.includes(key)) storeTracking();
   save();
   after?.();
   redraw();
@@ -120,91 +156,115 @@ const ui = {};
   ui.source = f.link();
   ui.sourceAt = f.link();
   ui.sourceAt.text = '↗ the original at this frame';
+  f.button('remove clip', {
+    kind: 'danger', hint: 'Delete this clip (its video, poses and sound in .cache/videos); exports in outputs/ stay.',
+    onClick: () => removeClip(),
+  });
 }
 {
-  const f = panel.folder('Discs');
-  const slider = (key, label, step, hint) => f.slider(label, {
-    min: RANGES[key][0], max: RANGES[key][1], step, value: S[key], hint, onChange: (v) => set(key, v),
+  const f = panel.folder('Tracking');
+  ui.zoom = f.slider('zoom', {
+    min: RANGES.g_zoom[0], max: RANGES.g_zoom[1], step: 0.05, value: S.g_zoom,
+    hint: "Canvas px per px of the clip (1: the clip's own size; two people: both pictures alike).",
+    onChange: (v) => set('g_zoom', v),
   });
-  const unit = 'In px of the tracked person scaled to 400 px tall, so the same in every clip.';
-  ui.radius = slider('g_radius', 'radius', 1, `Disc radius until the switch. ${unit}`);
-  ui.radius2 = slider('g_radius2', 'radius after', 1, `Disc radius after the switch. ${unit}`);
-  ui.zoom = slider('g_zoom', 'zoom', 0.05, 'At zoom 1 the tracked person is about 400 px tall, in every clip.');
-}
-{
-  const f = panel.folder('Switch');                    // the piece's one change: radius up, sound band opens
-  ui.switchFrame = f.slider('frame', {
-    min: 0, max: 1, step: 1, value: 0,
-    hint: 'The frame of this clip where the change starts (each clip keeps its own).',
-    onChange: (v) => setSwitchFrame(v),
-  });
-  f.button('switch here (the frame on screen)', { onClick: () => setSwitchFrame(cur) });
-  ui.ramp = f.slider('transition s', {
-    min: 0, max: 3, step: 0.05, value: S.g_ramp, hint: 'How long the change takes (a smooth ease); 0 = a cut.',
-    onChange: (v) => set('g_ramp', v, timelineChanged),
-  });
-  ui.switchNote = f.text('lines');
-}
-{
-  // which joints get a disc (for every person of the clip): a left / right pair per row, top to bottom of the
-  // body (the person's own left and right); the nose and the hip midpoint across both columns
-  const f = panel.folder('Joints & tracking');
-  const rows = [];
-  for (const j of DISC_JOINTS) {
-    const name = COCO[j];
-    if (name.startsWith('right_') && DISC_JOINTS.some((k) => COCO[k] === `left_${name.slice(6)}`)) continue;
-    const pair = name.startsWith('left_') ? COCO.indexOf(`right_${name.slice(5)}`) : -1;
-    const cell = (k, label) => ({ label, value: S[JKEY[k]], onChange: (v) => set(JKEY[k], v, syncTrack),
-                                  hint: k === NOSE ? 'The head disc.' : undefined });
-    rows.push(pair >= 0 ? [cell(j, name.replace('_', ' ')), cell(pair, COCO[pair].replace('_', ' '))]
-                        : [cell(j, name === 'hip' ? 'hip (midpoint of the two)' : name)]);
-  }
-  f.checkGrid(rows);
   ui.track = f.select('track', {
     options: trackOptions(), value: S.g_track,
-    hint: 'This point stays at the canvas centre. Only joints with a disc are listed (hip: the midpoint of the '
-        + "two hips); fixed: the clip's mean hip position.",
-    onChange: (v) => set('g_track', v, rebuild),
+    hint: "This point stays at the canvas centre (hip: the midpoint of the two hips); fixed: the clip's mean hip "
+        + 'position.',
+    onChange: (v) => set('g_track', v, () => { rebuild(); showAlign(); }),
+  });
+  ui.align = f.select('align to', {
+    options: alignOptions(), value: S.g_align,
+    hint: 'A second joint: the picture turns so that the link from the tracked joint to this one keeps one '
+        + 'direction on screen (the link stands still; the rest of the picture turns and moves). '
+        + 'off: no turning. Needs a tracked joint (not fixed).',
+    onChange: (v) => set('g_align', v, () => { rebuild(); showAlign(); }),
+  });
+  ui.alignAngle = f.slider('link angle °', {
+    min: -180, max: 180, step: 1, value: S.g_align_angle,
+    hint: "The link's direction on screen (from the tracked joint to the second one): 0 = straight up, "
+        + '90 = right, 180 = down, -90 = left (clockwise).',
+    onChange: (v) => set('g_align_angle', v, rebuild),
+  });
+  ui.alignAngle2 = f.slider('link angle lower °', {
+    min: -180, max: 180, step: 1, value: S.g_align_angle2,
+    hint: "Two people: the link's direction on screen for the lower one (0 = straight up, clockwise).",
+    onChange: (v) => set('g_align_angle2', v, rebuild),
   });
   ui.person = f.select('person', {
     options: [], value: '',
-    hint: 'Clips with more than one person: whose joint is tracked (and whose height sets the scale).',
-    onChange: (v) => set('g_person', v, () => { rebuild(); showSize(); }),
+    hint: 'Clips with more than one person: whose joints are tracked (and whose height sets the scale).',
+    onChange: (v) => set('g_person', v, rebuild),
   });
   ui.person.visible = false;
-  ui.solo = f.checkbox('only this person', {
-    value: S.g_solo, hint: 'Discs only for the tracked person (also in the export).',
-    onChange: (v) => set('g_solo', v),
+  ui.split = f.checkbox('two people', {
+    value: S.g_split,
+    hint: 'Clips with two people or more: two pictures overlaid on the whole canvas, each placed and turned by '
+        + "one person: the farther one's tracked joint at the centre of the upper half, the nearer one's at the "
+        + 'centre of the lower half (each at its own scale; the same track and align to, a link angle each). '
+        + 'Where they overlap, their mean. Also in the export.',
+    onChange: (v) => set('g_split', v, () => { rebuild(); showSplit(); showAlign(); }),
   });
-  ui.solo.visible = false;
+  ui.splitTop = f.select('upper person', {
+    options: ['auto'], value: S.g_split_top,
+    hint: 'Whose tracked joint is held at the centre of the upper half; auto: the one farther away (higher in the '
+        + 'picture).',
+    onChange: (v) => set('g_split_top', v, rebuild),
+  });
+  ui.splitBottom = f.select('lower person', {
+    options: ['auto'], value: S.g_split_bottom,
+    hint: 'Whose tracked joint is held at the centre of the lower half; auto: the nearer one (lower in the picture).',
+    onChange: (v) => set('g_split_bottom', v, rebuild),
+  });
+}
+
+/** The split rows show only for clips with more than one person, the halves' people only when split. */
+function showSplit() {
+  const many = (clip?.P ?? 1) > 1, on = many && S.g_split;
+  ui.split.visible = many;
+  ui.splitTop.visible = ui.splitBottom.visible = on;
+  ui.person.disabled = on;
+}
+ui.split.visible = ui.splitTop.visible = ui.splitBottom.visible = false;     // until a clip says how many people
+
+
+{
+  // what makes the pinned joints show: a long exposure (what moves leaves trails, they stay sharp); and how many
+  // frames a second are shown
+  const f = panel.folder('Exposure');
+  ui.trail = f.checkbox('long exposure', {
+    value: S.g_trail,
+    hint: 'Each frame is laid over the ones before, which fade out: what moves on screen leaves a trail and the '
+        + 'tracked joint, which stands still, stays sharp. The trail stays through a zoom, a pause or a jump in '
+        + 'the timeline. Also in the export.',
+    onChange: (v) => set('g_trail', v, () => { hold.key = ''; showExposure(); }),
+  });
+  ui.trailS = f.slider('trail s', {
+    min: RANGES.g_trail_s[0], max: RANGES.g_trail_s[1], step: 0.05, value: S.g_trail_s,
+    hint: 'How long a trail lasts: the time for an old frame to fade to about a third.',
+    onChange: (v) => set('g_trail_s', v),
+  });
+  ui.fps = f.slider('frame rate', {
+    min: RANGES.g_fps[0], max: RANGES.g_fps[1], step: 1, value: S.g_fps,
+    hint: "Frames shown a second (at most the clip's own): the clip plays at its own speed and each frame is "
+        + 'held until the next one. With the long exposure, a low rate leaves separate copies. Also in the export.',
+    onChange: (v) => set('g_fps', v),
+  });
 }
 {
-  const f = panel.folder('Sound');                     // the clip's sound through one frequency band (web/sound.js)
+  const f = panel.folder('Overlay');
+  ui.points = f.checkbox('tracked points', {
+    value: S.g_points,
+    hint: "The tracked person's joints over the picture, as they were found in the frame shown: the tracked "
+        + 'point (blue ring) and the second joint of the link (orange). Only on this page: never in the export.',
+    onChange: (v) => set('g_points', v),
+  });
+}
+{
+  const f = panel.folder('Sound');                     // the clip's own sound (web/sound.js)
   ui.sound = f.checkbox('sound', { value: S.g_sound, hint: 'Also in the export.',
                                    onChange: (v) => set('g_sound', v, soundChanged) });
-  const wrap = document.createElement('div');
-  wrap.className = 'row wide';
-  f.body.append(wrap);
-  ui.graph = new BandGraph(wrap, {
-    get: () => ({ params: soundParams(), w: clip ? switchWeight(clamp(cur, 0, clip.n - 1) / clip.fps) : 0, sound }),
-    onChange: ({ f: fv, w }) => {
-      S.g_f1 = fv;
-      S.g_w1 = w;
-      save();
-      soundChanged();
-    },
-  });
-  ui.f1 = f.slider('band Hz', { min: 20, max: 20000, log: true, value: S.g_f1, hint: 'Centre of the band.',
-                                onChange: (v) => set('g_f1', v, soundChanged) });
-  ui.w1 = f.slider('band width', { min: 0.05, max: 6, step: 0.05, value: S.g_w1, hint: 'Width of the band in octaves.',
-                                   onChange: (v) => set('g_w1', v, soundChanged) });
-  ui.gain = f.slider('gain dB', { min: -24, max: 40, step: 0.5, value: S.g_gain,
-                                  hint: 'Before the switch (a narrow band is quiet).',
-                                  onChange: (v) => set('g_gain', v, soundChanged) });
-  ui.gain2 = f.slider('gain after dB', { min: -24, max: 24, step: 0.5, value: S.g_gain2,
-                                         hint: 'After the switch (the whole range); it moves on the same curve. '
-                                             + 'The export is scaled down only if it would clip.',
-                                         onChange: (v) => set('g_gain2', v, soundChanged) });
   ui.soundNote = f.text();
 }
 {
@@ -248,7 +308,9 @@ const status = (t) => { ui.status.text = t; };
 // the playback bar under the picture (it loops; Space plays / pauses, F is fullscreen)
 const bar = {
   play: document.getElementById('play'), seek: document.getElementById('seek'),
-  tick: document.getElementById('tick'), count: document.getElementById('count'),
+  count: document.getElementById('count'), scrub: document.getElementById('scrub'),
+  trimIn: document.getElementById('trimIn'), trimOut: document.getElementById('trimOut'),
+  shadeIn: document.getElementById('shadeIn'), shadeOut: document.getElementById('shadeOut'),
 };
 let wantPlay = true;                                   // playing, or will be once the clip is loaded
 bar.play.addEventListener('click', () => setPlaying(video.paused));
@@ -261,27 +323,96 @@ function showFrame(i) {
   bar.count.textContent = clip ? `${i} / ${clip.n - 1}` : '';
 }
 
-function showTick() {
-  bar.tick.hidden = !clip;
-  if (clip) bar.tick.style.left = `calc(${switchFrame(clip) / Math.max(clip.n - 1, 1)} * (100% - 14px) + 7px)`;
+/** x on the playback bar of frame i (as the range's thumb: 7px in from each end). */
+const barX = (i) => `calc(${i / Math.max(clip.n - 1, 1)} * (100% - 14px) + 7px)`;
+
+/** The trim on the bar ([ ] and the dimmed frames outside it) and in the status line. */
+function showTrim() {
+  bar.scrub.toggleAttribute('data-off', !clip);
+  if (!clip) return;
+  const [a, b] = trimOf(clip);
+  bar.trimIn.style.left = bar.shadeIn.style.width = barX(a);
+  bar.trimOut.style.left = bar.shadeOut.style.left = barX(b);
+  bar.count.title = `${clip.vfps.toFixed(2)} fps; trim ${a}–${b}`;
+  showSize();
 }
 
-/** After a joint is ticked or unticked: list what can be tracked now; an unticked tracked joint hands
- *  tracking to the first choice left. */
-function syncTrack() {
-  const opts = trackOptions();
-  ui.track.setOptions(opts);
-  if (opts.includes(S.g_track)) return;
-  S.g_track = opts[0];
-  ui.track.value = S.g_track;
+/** Move the trim's first ('in') or last ('out') frame to f; the other end gives way only as far as it must
+ *  (the trim keeps at least one frame). `look`: show that frame (paused) while it is set. */
+function setTrim(which, f, look = false) {
+  if (!clip) return;
+  let [a, b] = trimOf(clip);
+  f = clamp(Math.round(f), 0, clip.n - 1);
+  if (which === 'in') { a = f; b = Math.max(b, a); } else { b = f; a = Math.min(a, b); }
+  S.g_trim_in = { ...S.g_trim_in, [clip.seq]: a };
+  S.g_trim_out = { ...S.g_trim_out, [clip.seq]: b };
   save();
-  rebuild();
+  showTrim();
+  if (look) { setPlaying(false); seekUser(f); }
 }
+
+function resetTrim() {
+  if (!clip) return;
+  const drop = (m) => Object.fromEntries(Object.entries(m).filter(([k]) => k !== clip.seq));
+  S.g_trim_in = drop(S.g_trim_in);
+  S.g_trim_out = drop(S.g_trim_out);
+  save();
+  showTrim();
+}
+
+// dragging [ or ]: the frame under the pointer is shown (paused) as it moves, and stays (Space plays the trim);
+// a double-click on either gives back the whole clip
+for (const [el, which] of [[bar.trimIn, 'in'], [bar.trimOut, 'out']]) {
+  const at = (e) => {
+    const r = bar.scrub.getBoundingClientRect();
+    return ((e.clientX - r.left - 7) / Math.max(r.width - 14, 1)) * (clip.n - 1);
+  };
+  el.addEventListener('pointerdown', (e) => {
+    if (!clip || e.button !== 0) return;
+    e.preventDefault();
+    el.setPointerCapture(e.pointerId);
+    el.classList.add('drag');
+    setTrim(which, at(e), true);
+  });
+  el.addEventListener('pointermove', (e) => {
+    if (el.hasPointerCapture(e.pointerId)) setTrim(which, at(e), true);
+  });
+  const end = (e) => {
+    if (!el.hasPointerCapture(e.pointerId)) return;
+    el.releasePointerCapture(e.pointerId);
+    el.classList.remove('drag');
+  };
+  el.addEventListener('pointerup', end);
+  el.addEventListener('pointercancel', end);
+  el.addEventListener('dblclick', () => resetTrim());
+}
+
+/** The link angle only matters while aligning; aligning needs a tracked joint other than the second one. */
+function showAlign() {
+  const on = S.g_align !== 'off', two = S.g_split && (clip?.P ?? 1) > 1;
+  ui.alignAngle.visible = on;
+  ui.alignAngle.label = two ? 'link angle upper °' : 'link angle °';
+  ui.alignAngle2.visible = on && two;
+  ui.align.disabled = S.g_track === 'fixed';
+  ui.alignAngle.disabled = ui.alignAngle2.disabled = S.g_track === 'fixed' || S.g_align === S.g_track;
+}
+ui.alignAngle.visible = S.g_align !== 'off';                 // showAlign() once a clip is there
+ui.alignAngle2.visible = false;
+
+/** A second joint is set and can be used (a tracked joint that is not it). */
+function aligning() {
+  return S.g_align !== 'off' && S.g_track !== 'fixed' && S.g_align !== S.g_track;
+}
+
+function showExposure() {
+  ui.trailS.disabled = !S.g_trail;
+}
+showExposure();
 
 // ------------------------------------------------------------------ drawing
 let renderer;
 try {
-  renderer = new DiscRenderer(canvas);
+  renderer = new FrameRenderer(canvas);
 } catch (e) {
   status(`${e.message}: this page needs WebGL2 (a current Chrome, Safari or Firefox)`);
   throw e;
@@ -293,45 +424,134 @@ if (!('requestVideoFrameCallback' in HTMLVideoElement.prototype)) {
 let clip = null;          // the loaded clip: keypoints, anchor, frame counts
 let cur = 0;              // the frame shown
 const t0 = 0;             // presentation time of frame 0
-const discs = new Float32Array(DiscRenderer.maxDiscs * 3);
 
 const frameOf = (t) => Math.round((t - t0) * clip.vfps);
 const timeOf = (i) => t0 + (i + 0.5) / clip.vfps;
 
-/** Canvas px per source px at zoom 1: the tracked person's skeleton becomes ref_height px tall. */
-const scaleOf = (c) => c.refHeight / c.heights[Math.max(c.persons.indexOf(S.g_person), 0)];
+/** The row a view's tracked joint is held at: the canvas centre for one person; for two, the centres of the upper
+ *  and lower halves. As in viewer.py views_of. */
+function centreY(v) {
+  if (v.upper === undefined) return CY;
+  return v.upper ? H / 4 : 3 * H / 4;
+}
+
+/** The views drawn, each the whole frame placed by one person: g_person at the canvas centre, or (two people)
+ *  the person farther away at the centre of the upper half and the nearer one at the centre of the lower half (or
+ *  the people chosen for them), each with its own link angle. As in viewer.py views_of. */
+function viewPeople(c) {
+  if (!(S.g_split && c.P > 1)) return [{ p: Math.max(c.persons.indexOf(S.g_person), 0), angle: S.g_align_angle }];
+  const byDepth = [...c.persons.keys()].sort((a, b) => c.hipY[a] - c.hipY[b]);     // far (higher) first
+  const top = c.persons.includes(S.g_split_top) ? c.persons.indexOf(S.g_split_top) : byDepth[0];
+  const bottom = c.persons.includes(S.g_split_bottom) ? c.persons.indexOf(S.g_split_bottom)
+    : byDepth.slice().reverse().find((p) => p !== top);
+  return [{ p: top, upper: true, angle: S.g_align_angle }, { p: bottom, upper: false, angle: S.g_align_angle2 }];
+}
 
 function showSize() {
   if (!clip) return;
-  const h = clip.heights[Math.max(clip.persons.indexOf(S.g_person), 0)];
-  status(`${clip.label}: ${clip.n} frames (${(clip.n / clip.fps).toFixed(1)} s); `
-         + `skeleton ${Math.round(h)} px → ×${scaleOf(clip).toFixed(2)}`);
+  const [a, b] = trimOf(clip);
+  const whole = `${clip.label}: ${clip.n} frames (${(clip.n / clip.fps).toFixed(1)} s)`;
+  status(a === 0 && b === clip.n - 1 ? whole
+    : `${whole}; trim ${a}–${b}: ${b - a + 1} frames (${((b - a + 1) / clip.fps).toFixed(2)} s)`);
 }
 
-/** Draw frame `cur` from the uploaded video frame: every ticked joint of every person in view is a disc. */
-function draw() {
+// what the accumulation holds: the video frame in the texture (its clip, frame index and sample: the frame's
+// period at the chosen frame rate) and the settings it was drawn with
+const hold = { seq: '', frame: -1, sample: -1, key: '', started: false };
+
+/** The frame rate shown for clip c: g_fps, at most the clip's own. */
+const fpsOf = (c) => Math.min(S.g_fps, c.fps);
+
+/** Draw frame `cur`: the whole frame, the tracked joint at the centre. fresh: the video shows a new frame now.
+ *  Frames are shown at fpsOf: a frame in a period (sample) already shown is not taken up; the one before stays.
+ *  With the long exposure each shown frame is blended into what is there with weight 1 - exp(-1 / (trail s * fps))
+ *  (a few samples on at once: that many steps), so the trail stays through a seek, a loop, a pause and other
+ *  settings (which draw the held frame again as one more step). Without it, the frame alone. As in viewer.py
+ *  Exports._run. */
+function draw(fresh = false) {
   const c = clip;
-  if (!c?.anchor) {
-    renderer.render({ discs, n: 0, zoom: 1, offset: [0, 0] });
-    return;
-  }
-  const i = clamp(cur, 0, c.nk - 1);
-  const k = scaleOf(c), z = S.g_zoom * k, ax = c.anchor[2 * i], ay = c.anchor[2 * i + 1];
-  let m = 0;
-  const solo = S.g_solo ? Math.max(c.persons.indexOf(S.g_person), 0) : -1;
-  const radius = S.g_radius + (S.g_radius2 - S.g_radius) * switchWeight(i / c.fps, c);
-  for (let p = 0; p < c.P; p++) {
-    if (solo >= 0 && p !== solo) continue;            // "only this person": the others get no discs
-    for (const j of DISC_JOINTS) {
-      const o = ((i * c.P + p) * J + j) * 2, x = c.kp[o], y = c.kp[o + 1];
-      if (!S[JKEY[j]] || !Number.isFinite(x) || !Number.isFinite(y) || m >= DiscRenderer.maxDiscs) continue;
-      discs[3 * m] = CX + z * (x - ax);                 // cut at the joint and pasted there
-      discs[3 * m + 1] = CY + z * (y - ay);
-      discs[3 * m + 2] = Math.max(radius * S.g_zoom, 0.5);
-      m++;
+  if (!c?.views) { renderer.present(); drawPoints(); return; }
+  const f = fpsOf(c);
+  const i = clamp(cur, 0, c.nk - 1), sample = Math.floor(i * f / c.fps + 1e-9);
+  const take = fresh && (sample !== hold.sample || c.seq !== hold.seq);
+  if (!take && c.seq !== hold.seq) { renderer.present(); drawPoints(); return; }  // the texture: another clip
+  const key = [S.g_zoom, S.g_track, S.g_align, S.g_align_angle, S.g_align_angle2, S.g_person, S.g_split,
+               S.g_split_top, S.g_split_bottom].join('|');
+  if (take || key !== hold.key) {
+    let steps = 1;
+    if (take) {
+      const ds = sample - hold.sample;
+      if (c.seq === hold.seq && ds > 0 && ds <= 5) steps = ds;
+      renderer.upload(video);
+      Object.assign(hold, { seq: c.seq, frame: i, sample });
     }
+    const j = clamp(hold.frame, 0, c.nk - 1);
+    const views = c.views.map((v) => placement(v, j));
+    const alpha = S.g_trail && hold.started ? 1 - Math.exp(-steps / (S.g_trail_s * f)) : 1;
+    renderer.frame({ views, alpha });
+    hold.key = key;
+    hold.started = true;
   }
-  renderer.render({ discs, n: m, zoom: z, offset: [CX - z * ax, CY - z * ay] });
+  renderer.present();
+  drawPoints();
+}
+
+/** How view v places frame j: canvas = z R (source - anchor) + the view's centre. */
+function placement(v, j) {
+  const z = S.g_zoom * SCALE, ax = v.anchor[2 * j], ay = v.anchor[2 * j + 1];
+  const rot = v.rot[j], cs = Math.cos(rot), sn = Math.sin(rot);
+  return { zoom: z, rot, offset: [CX - z * (cs * ax - sn * ay), centreY(v) - z * (sn * ax + cs * ay)] };
+}
+
+/** The tracked points over the picture (g_points): each view's person in the frame the picture holds, placed as
+ *  that view places it. A layer of the page only: the export (viewer.py) never draws it. */
+function drawPoints() {
+  pctx.setTransform(1, 0, 0, 1, 0, 0);
+  pctx.clearRect(0, 0, W, H);
+  const c = clip;
+  if (!S.g_points || !c?.views || c.seq !== hold.seq || hold.frame < 0) return;
+  const j = clamp(hold.frame, 0, c.nk - 1);
+  for (const v of c.views) {
+    const { zoom: z, rot, offset: [ox, oy] } = placement(v, j);
+    const cs = Math.cos(rot), sn = Math.sin(rot);
+    const at = (sx, sy) => [z * (cs * sx - sn * sy) + ox, z * (sn * sx + cs * sy) + oy];
+    const pts = [];
+    for (let k = 0; k < J; k++) {
+      const o = ((j * c.P + v.p) * J + k) * 2, sx = c.kp[o], sy = c.kp[o + 1];
+      pts.push(Number.isFinite(sx) && Number.isFinite(sy) ? at(sx, sy) : null);
+    }
+    pctx.setTransform(SCALE, 0, 0, SCALE, 0, 0);     // marks at the export's size; placed in canvas px
+    const at0 = at;
+    const atS = (sx, sy) => at0(sx, sy).map((u) => u / SCALE);
+    pts.forEach((q, k) => { if (q) pts[k] = q.map((u) => u / SCALE); });
+    pctx.lineWidth = 2;
+    pctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
+    pctx.beginPath();
+    for (const [a, b] of BONES) {
+      if (!pts[a] || !pts[b]) continue;
+      pctx.moveTo(...pts[a]);
+      pctx.lineTo(...pts[b]);
+    }
+    pctx.stroke();
+    const dot = (p, r, fill) => {
+      pctx.beginPath();
+      pctx.arc(p[0], p[1], r, 0, 2 * Math.PI);
+      pctx.fillStyle = fill;
+      pctx.fill();
+      pctx.lineWidth = 1.5;
+      pctx.strokeStyle = '#000';
+      pctx.stroke();
+    };
+    for (let k = 0; k < COCO.length; k++) if (pts[k] && COCO[k] !== 'hip') dot(pts[k], 4.5, '#fff');
+    if (v.alignPts) dot(atS(v.alignPts[2 * j], v.alignPts[2 * j + 1]), 7, '#fd7e14');
+    const [cx, cy] = atS(v.anchor[2 * j], v.anchor[2 * j + 1]);         // the tracked point (the view's centre)
+    pctx.beginPath();
+    pctx.arc(cx, cy, 11, 0, 2 * Math.PI);
+    pctx.lineWidth = 3.5;
+    pctx.strokeStyle = '#228be6';
+    pctx.stroke();
+    dot([cx, cy], 4.5, '#228be6');
+  }
 }
 
 let redrawQueued = false;
@@ -359,38 +579,97 @@ function fillNaN(a, n) {
   return out;
 }
 
-/** The point kept at the canvas centre in every frame: hips midpoint, a joint, or the clip's mean hips. */
+/** Every view's tracking: the point kept at its centre in every frame (hips midpoint, a joint, or the clip's mean
+ *  hips), the second joint and the rotation, for the view's person. */
 function rebuild() {
   const c = clip;
   if (!c) return;
-  const { kp, P, nk } = c;
-  const who = [Math.max(c.persons.indexOf(S.g_person), 0)];      // always one person
-  const mean = (joints) => {               // mean over the chosen people and joints, gaps filled
-    const out = new Float64Array(2 * nk);
-    for (let i = 0; i < nk; i++) {
-      let sx = 0, sy = 0, m = 0;
-      for (const p of who) {
-        for (const j of joints) {
-          const o = ((i * P + p) * J + j) * 2;
-          if (Number.isFinite(kp[o]) && Number.isFinite(kp[o + 1])) { sx += kp[o]; sy += kp[o + 1]; m++; }
-        }
-      }
-      out[2 * i] = m ? sx / m : NaN;
-      out[2 * i + 1] = m ? sy / m : NaN;
+  c.views = viewPeople(c).map((v) => {
+    const mean = (joints) => meanOf(c, v.p, joints);
+    const hips = mean(HIPS);
+    let anchor = hips;
+    if (S.g_track === 'fixed') {
+      let mx = 0, my = 0;
+      for (let i = 0; i < c.nk; i++) { mx += hips[2 * i]; my += hips[2 * i + 1]; }
+      anchor = new Float64Array(2 * c.nk);
+      for (let i = 0; i < c.nk; i++) { anchor[2 * i] = mx / c.nk; anchor[2 * i + 1] = my / c.nk; }
+    } else if (COCO.includes(S.g_track)) {
+      anchor = mean([COCO.indexOf(S.g_track)]);
     }
-    return fillNaN(out, nk);
-  };
-  const hips = mean(HIPS);
-  let anchor = hips;
-  if (S.g_track === 'fixed') {
-    let mx = 0, my = 0;
-    for (let i = 0; i < nk; i++) { mx += hips[2 * i]; my += hips[2 * i + 1]; }
-    anchor = new Float64Array(2 * nk);
-    for (let i = 0; i < nk; i++) { anchor[2 * i] = mx / nk; anchor[2 * i + 1] = my / nk; }
-  } else if (COCO.includes(S.g_track)) {
-    anchor = mean([COCO.indexOf(S.g_track)]);
+    const alignPts = aligning() && COCO.includes(S.g_align) ? mean([COCO.indexOf(S.g_align)]) : null;
+    return { ...v, anchor, alignPts, rot: rotationOf(c, anchor, alignPts, v.angle) };
+  });
+}
+
+/** (n, 2) the mean of person p's given joints in every frame, gaps filled. */
+function meanOf(c, p, joints) {
+  const { kp, P, nk } = c;
+  const out = new Float64Array(2 * nk);
+  for (let i = 0; i < nk; i++) {
+    let sx = 0, sy = 0, m = 0;
+    for (const j of joints) {
+      const o = ((i * P + p) * J + j) * 2;
+      if (Number.isFinite(kp[o]) && Number.isFinite(kp[o + 1])) { sx += kp[o]; sy += kp[o + 1]; m++; }
+    }
+    out[2 * i] = m ? sx / m : NaN;
+    out[2 * i + 1] = m ? sy / m : NaN;
   }
-  c.anchor = anchor;
+  return fillNaN(out, nk);
+}
+
+/** The picture's rotation (radians, clockwise on screen) in every frame: with a second joint (g_align), the link
+ *  from the tracked joint to it keeps one direction on screen: `angle` degrees clockwise from straight up. Frames
+ *  where the direction is unknown hold the nearest known one. b: the second joint in every frame (null: no second
+ *  joint usable, no turning). As in viewer.py rotation_of. */
+function rotationOf(c, anchor, b, angle) {
+  const nk = c.nk, rot = new Float64Array(nk);
+  if (!b) return rot;
+  const u = new Float64Array(2 * nk);
+  for (let i = 0; i < nk; i++) {
+    const dx = b[2 * i] - anchor[2 * i], dy = b[2 * i + 1] - anchor[2 * i + 1], l = Math.hypot(dx, dy);
+    u[2 * i] = l > 1e-3 ? dx / l : NaN;                 // unit direction; none where the two coincide
+    u[2 * i + 1] = l > 1e-3 ? dy / l : NaN;
+  }
+  const f = fillNaN(u, nk);
+  if (f.every((v) => v === 0)) return rot;             // never known
+  const target = (angle - 90) * Math.PI / 180;           // 0° = up on screen (y down: -90°)
+  for (let i = 0; i < nk; i++) rot[i] = target - Math.atan2(f[2 * i + 1], f[2 * i]);
+  return rot;
+}
+
+// ------------------------------------------------------------------ removing clips
+async function removeClip() {
+  const seq = S.g_seq;
+  if (!SEQS.includes(seq)) return;
+  if (!confirm(`Remove the clip "${seq}"?\n\nIts video, poses and sound are deleted from .cache/videos; `
+               + 'exports in outputs/ stay. This cannot be undone.')) return;
+  try {
+    const { clips } = await postJSON('/api/clip/remove', { name: seq });
+    for (const k of ['g_trim_in', 'g_trim_out', 'g_tracking']) {
+      const { [seq]: _, ...rest } = S[k];
+      S[k] = rest;
+    }
+    const at = SEQS.indexOf(seq);
+    SEQS.splice(0, SEQS.length, ...clips);
+    ui.seq.setOptions(SEQS);
+    if (!SEQS.length) {                                // nothing left: an empty picture
+      loadToken++;
+      clip = null;
+      video.removeAttribute('src');
+      video.load();
+      sound.stop();
+      renderer.frame({ views: [] });
+      renderer.present();
+      showTrim();
+      status(`removed ${seq}; no clips left: add one below`);
+      return;
+    }
+    const next = SEQS[Math.min(at, SEQS.length - 1)];
+    ui.seq.value = next;
+    set('g_seq', next, loadClip);
+  } catch (e) {
+    status(`not removed: ${e.message}`);
+  }
 }
 
 // ------------------------------------------------------------------ clip loading
@@ -409,6 +688,12 @@ async function openClip(token) {
   const seq = S.g_seq, label = seq;
   const q = `seq=${encodeURIComponent(seq)}`;
   status(`loading ${label} …`);
+  restoreTracking(seq);
+  for (const [u, k] of [[ui.zoom, 'g_zoom'], [ui.track, 'g_track'], [ui.align, 'g_align'],
+                        [ui.alignAngle, 'g_align_angle'], [ui.alignAngle2, 'g_align_angle2'], [ui.split, 'g_split']]) {
+    u.value = S[k];
+  }
+  showAlign();
   clip = null;
   video.pause();
   const r = await fetch(`/api/clip?${q}`);
@@ -424,16 +709,28 @@ async function openClip(token) {
   const P = meta.persons.length, nk = kp.length / (P * J * 2);
   const c = {
     seq, label, kp, P, nk, persons: meta.persons, info: meta.info, hasAudio: meta.has_audio,
-    heights: meta.heights, refHeight: meta.ref_height,
     fps: meta.fps, vfps: meta.video_fps > 0 ? meta.video_fps : meta.fps,
     n: meta.frames > 0 ? Math.min(nk, meta.frames) : nk,     // keypoints can run a frame past the video
   };
   c.step = Math.max(1, Math.round(c.fps / 30));        // export: 50 fps -> every 2nd frame at 25 fps
   c.rate = c.fps / c.step;
 
-  ui.person.visible = ui.solo.visible = P > 1;        // tracking always follows one person
+  ui.person.visible = P > 1;                          // tracking always follows one person
   ui.person.setOptions(c.persons);
-  if (!c.persons.includes(S.g_person)) { S.g_person = c.persons[0]; save(); }
+  c.hipY = c.persons.map((_, p) => {                  // mean height of the hips in the picture: far is higher
+    const hip = COCO.indexOf('hip');
+    let sy = 0, m = 0;
+    for (let i = 0; i < nk; i++) { const y = kp[((i * P + p) * J + hip) * 2 + 1]; if (Number.isFinite(y)) { sy += y; m++; } }
+    return m ? sy / m : 0;
+  });
+  for (const [u, key] of [[ui.splitTop, 'g_split_top'], [ui.splitBottom, 'g_split_bottom']]) {
+    u.setOptions(['auto', ...c.persons]);
+    if (S[key] !== 'auto' && !c.persons.includes(S[key])) S[key] = 'auto';
+    u.value = S[key];
+  }
+  if (!c.persons.includes(S.g_person)) S.g_person = c.persons[0];
+  storeTracking();
+  save();
   ui.person.value = S.g_person;
   video.muted = true;
   video.loop = true;
@@ -461,15 +758,13 @@ async function openClip(token) {
   if (token !== loadToken) return;
   clip = c;
   rebuild();
-  ui.switchFrame.setRange(0, c.n - 1);
-  ui.switchFrame.value = switchFrame(c);
-  showSwitch();
+  showSplit();
+  showAlign();
   soundChanged();
   bar.seek.max = c.n - 1;
-  bar.count.title = `${c.vfps.toFixed(2)} fps`;
-  showSize();
+  showTrim();                                          // also the size
   showSource(c);
-  cur = Math.min(cur, c.n - 1);
+  cur = clamp(cur, ...trimOf(c));
   await seekTo(cur);
   if (token !== loadToken) return;
   show(cur);
@@ -485,15 +780,14 @@ const frameOfClock = () => clamp(Math.floor((video.currentTime - t0) * clip.vfps
 /** Upload the frame the video shows now as frame i and draw it. */
 function show(i) {
   if (i >= clip.n) {                                  // the keypoints end before the video does
-    if (!video.paused) {
-      if (video.loop) video.currentTime = timeOf(0);
+    if (!video.paused && !autoNext()) {
+      if (video.loop) video.currentTime = timeOf(trimOf(clip)[0]);
       else video.pause();
     }
     return;
   }
-  renderer.upload(video);
   cur = Math.max(i, 0);
-  draw();
+  draw(true);
   showFrame(cur);
 }
 
@@ -502,7 +796,15 @@ function show(i) {
 function onFrame(now, md) {
   video.requestVideoFrameCallback(onFrame);
   if (clip && !video.seeking) {
-    show(frameOf(md.mediaTime));
+    const i = frameOf(md.mediaTime), [a, b] = trimOf(clip);
+    if (!video.paused && performance.now() - lastUserSeek > 300) {
+      if (i >= b && autoNext()) return;              // fullscreen: on to the next clip at the trim's end
+      if (i > b || i < a) {
+        video.currentTime = timeOf(a);                // playing loops inside the trim (frames past it not drawn)
+        return;
+      }
+    }
+    show(i);
     syncSound(md.mediaTime);
   }
 }
@@ -514,7 +816,8 @@ function setPlaying(on) {
   showPlaying();
   if (!on) { video.pause(); return; }
   if (!clip) return;
-  if (video.ended || cur >= clip.n - 1) video.currentTime = timeOf(0);
+  const [a, b] = trimOf(clip);
+  if (video.ended || cur >= b || cur < a) video.currentTime = timeOf(a);
   video.play().catch((e) => {
     wantPlay = false;
     showPlaying();
@@ -526,30 +829,12 @@ video.addEventListener('play', () => { wantPlay = true; showPlaying(); });
 video.addEventListener('pause', () => { if (!loading) { wantPlay = false; showPlaying(); } sound.stop(); });
 video.addEventListener('seeking', () => sound.stop());
 
-// ------------------------------------------------------------------ sound and the switch
+// ------------------------------------------------------------------ sound
 const sound = new Sound();
-const soundParams = () => ({ on: S.g_sound, f: S.g_f1, w: S.g_w1, gain: S.g_gain, gain2: S.g_gain2 });
 
-function timeline() {
-  const c = clip;
-  return { weight: (t) => switchWeight(t, c), ts: switchFrame(c) / c.fps, dur: S.g_ramp };
-}
-
-/** After a sound setting changed: sliders follow, the automation is laid out again. */
+/** After the sound was turned on or off. */
 function soundChanged() {
-  ui.f1.value = S.g_f1;
-  ui.w1.value = S.g_w1;
-  if (clip) sound.set(soundParams(), timeline(), clamp(cur, 0, clip.n - 1) / clip.fps);
-}
-
-function setSwitchFrame(f) {
-  if (!clip) return;
-  S.g_switch_frames = { ...S.g_switch_frames, [clip.seq]: clamp(Math.round(f), 0, clip.n - 1) };
-  ui.switchFrame.value = S.g_switch_frames[clip.seq];
-  showTick();
-  save();
-  timelineChanged();
-  redraw();
+  sound.set({ on: S.g_sound });
 }
 
 /** Keep the sound with the video: (re)start it when it is off by more than 60 ms (a seek, a loop, a stall). */
@@ -561,36 +846,63 @@ function syncSound(t) {
   if (at == null || Math.abs(at - t) > 0.06) sound.start(t);
 }
 
-function showSwitch() {
-  showTick();
-  if (!clip) return;
-  const total = clip.n / clip.fps, f = switchFrame(clip), ts = f / clip.fps;
-  ui.switchNote.text = `frame ${f} = ${ts.toFixed(2)} s of ${total.toFixed(1)} s; `
-                     + `done by ${(ts + S.g_ramp).toFixed(2)} s`;
+/** Load the clip d places on in the list (round it). */
+function nextClip(d) {
+  if (SEQS.length < 2) return;
+  const at = Math.max(SEQS.indexOf(S.g_seq), 0);
+  const seq = SEQS[(at + d + SEQS.length) % SEQS.length];
+  ui.seq.value = seq;
+  cur = 0;                                             // from its start (the trim's first frame)
+  set('g_seq', seq, loadClip);
 }
 
-function timelineChanged() {
-  showSwitch();
-  if (clip) sound.set(soundParams(), timeline(), clamp(cur, 0, clip.n - 1) / clip.fps);
+/** Fullscreen, playing, at the end of the trim: the next clip plays (round the list); false: loop as before
+ *  (not fullscreen, a single clip, or a clip still loading). */
+function autoNext() {
+  if (!fullscreenElement() || loading || SEQS.length < 2) return false;
+  nextClip(1);
+  return true;
 }
 
 function seekUser(i) {
   if (!clip) return;
   lastUserSeek = performance.now();
-  video.currentTime = timeOf(clamp(i, 0, clip.n - 1));
+  i = clamp(Math.round(i), 0, clip.n - 1);
+  bar.seek.value = i;                                  // also when the seek came from a key or a trim handle
+  video.currentTime = timeOf(i);
 }
 
-// Space plays / pauses, F toggles fullscreen; not while typing a number (a focused dropdown would otherwise
-// jump to an entry starting with F, or open on Space)
+// Space plays / pauses, F toggles fullscreen, I / O put the trim's first / last frame at the frame on screen,
+// ← / → step one frame (paused; Shift: 10); not while typing a number (a focused dropdown would otherwise
+// jump to an entry starting with F, or open on Space), and the arrows not while a panel slider or dropdown
+// has the focus (they move it). In fullscreen only Space and ← / → (the previous / next clip, round the list).
 window.addEventListener('keydown', (e) => {
-  if ((e.code !== 'Space' && e.code !== 'KeyF') || e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+  const keys = ['Space', 'KeyF', 'KeyI', 'KeyO', 'ArrowLeft', 'ArrowRight'];
+  if (!keys.includes(e.code) || e.metaKey || e.ctrlKey || e.altKey) return;
+  const arrow = e.code.startsWith('Arrow'), full = !!fullscreenElement();
+  if (full) {
+    e.preventDefault();
+    if (e.repeat) return;
+    if (arrow) nextClip(e.code === 'ArrowRight' ? 1 : -1);
+    else if (e.code === 'Space') setPlaying(video.paused);
+    return;
+  }
+  if (e.repeat && !arrow) return;
   const a = document.activeElement;
   const typing = a && (a.tagName === 'TEXTAREA'
                        || (a.tagName === 'INPUT' && !['checkbox', 'range', 'color'].includes(a.type)));
   if (typing) return;
+  if (arrow && a && a !== document.body && a !== bar.seek && (a.tagName === 'INPUT' || a.tagName === 'SELECT')) return;
   e.preventDefault();
   if (e.code === 'KeyF') toggleFullscreen();
-  else setPlaying(video.paused);
+  else if (e.code === 'KeyI') setTrim('in', cur);
+  else if (e.code === 'KeyO') setTrim('out', cur);
+  else if (arrow) {
+    if (!clip) return;
+    setPlaying(false);
+    const base = performance.now() - lastUserSeek < 300 ? Number(bar.seek.value) : cur;   // keys held down
+    seekUser(base + (e.code === 'ArrowRight' ? 1 : -1) * (e.shiftKey ? 10 : 1));
+  } else setPlaying(video.paused);
 }, true);
 
 // ------------------------------------------------------------------ fullscreen
@@ -615,7 +927,23 @@ const awake = () => {                                  // the cursor hides after
   if (fullscreenElement()) idleTimer = setTimeout(() => frameEl.classList.add('idle'), 1500);
 };
 frameEl.addEventListener('mousemove', awake);
-for (const ev of ['fullscreenchange', 'webkitfullscreenchange']) document.addEventListener(ev, awake);
+for (const ev of ['fullscreenchange', 'webkitfullscreenchange']) document.addEventListener(ev, () => { awake(); fitCanvas(); });
+window.addEventListener('resize', () => { if (fullscreenElement()) fitCanvas(); });
+
+/** The canvas at the screen's size in fullscreen (device px, no export frame), else the export's 1080x1350. */
+function fitCanvas() {
+  const full = fullscreenElement() === frameEl;
+  const dpr = window.devicePixelRatio || 1;
+  const w = full ? Math.round(frameEl.clientWidth * dpr) : EXPORT_W;
+  const h = full ? Math.round(frameEl.clientHeight * dpr) : EXPORT_H;
+  if (w === W && h === H) return;
+  W = w; H = h; CX = W / 2; CY = H / 2; SCALE = H / EXPORT_H;
+  for (const cv of [canvas, pointsCanvas]) { cv.width = W; cv.height = H; }
+  renderer.resize(W, H);
+  hold.key = '';                                       // draw the held frame again, at the new size
+  hold.started = false;
+  draw();
+}
 
 /** Seek (paused) to frame i; resolves at `seeked`, when WebGL gets the new frame, with its index. */
 function seekTo(i) {

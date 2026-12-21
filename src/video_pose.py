@@ -15,6 +15,7 @@ DET_ID = "PekingU/rtdetr_r50vd_coco_o365"
 POSE_ID = "usyd-community/vitpose-plus-large"
 FLIP_PAIRS = ((1, 2), (3, 4), (5, 6), (7, 8), (9, 10), (11, 12), (13, 14), (15, 16))
 BODY = (5, 6, 11, 12, 13, 14, 15, 16)          # shoulders, hips, knees, ankles: how much of a body is seen
+UPPER = (0, 5, 6, 7, 8, 9, 10)                 # nose, shoulders, elbows, wrists: for close-ups (no legs in view)
 HIPS = (11, 12)
 
 
@@ -124,12 +125,35 @@ def extract(frames, model: PoseModel, max_people: int = 3, progress=None, batch:
     return out
 
 
-def select(raw: list[dict], people: int = 2, min_body: float = 0.35) -> tuple[np.ndarray, np.ndarray]:
+def shot_cuts(path: str, thr: float = 0.4) -> list[int]:
+    """The frames of a video where a new shot starts (a camera cut): the colour histogram of a small copy changes
+    by more than `thr` (Bhattacharyya distance) from the frame before."""
+    import cv2
+    cap = cv2.VideoCapture(path)
+    cuts, prev, i = [], None, 0
+    while True:
+        ok, img = cap.read()
+        if not ok:
+            break
+        h = cv2.calcHist([cv2.resize(img, (160, 90))], [0, 1, 2], None, [8, 8, 8], [0, 256] * 3)
+        h = cv2.normalize(h, h).flatten()
+        if prev is not None and cv2.compareHist(prev, h, cv2.HISTCMP_BHATTACHARYYA) > thr:
+            cuts.append(i)
+        prev, i = h, i + 1
+    cap.release()
+    return cuts
+
+
+def select(raw: list[dict], people: int = 2, min_body: float = 0.35, body_joints: tuple[int, ...] = BODY,
+           cuts=(), reacquire: int | None = None) -> tuple[np.ndarray, np.ndarray]:
     """Follow the `people` main persons through the frames.
 
-    Candidates are persons whose body (shoulders, hips, knees, ankles) is seen with mean score >= min_body; the
+    Candidates are persons whose body (body_joints: shoulders, hips, knees, ankles; UPPER for close-ups that show
+    only the upper body) is seen with mean score >= min_body; the
     first frame with enough of them starts the tracks, ordered left to right. Each later frame is matched to the
     tracks (Hungarian, on the mean joint distance to each track's predicted pose, relative to its size).
+    The tracks start again (the main persons chosen afresh) at every frame in `cuts` (a new camera shot, where
+    the people are elsewhere and at another size) and once every track has been unseen for `reacquire` frames.
     Returns uv (n, people, 17, 2) with NaN where a person was not found, and scores (n, people, 17)."""
     from scipy.optimize import linear_sum_assignment
     n = len(raw)
@@ -138,11 +162,16 @@ def select(raw: list[dict], people: int = 2, min_body: float = 0.35) -> tuple[np
     last: list[tuple[int, np.ndarray] | None] = [None] * people   # (frame, pose) of each track's last match
     prev: list[tuple[int, np.ndarray] | None] = [None] * people
     started = False
+    cuts = set(cuts)
     for i, r in enumerate(raw):
+        lost = reacquire is not None and all(t is None or i - t[0] > reacquire for t in last)
+        if started and (i in cuts or lost):                       # a new shot: choose the people again
+            started = False
+            last, prev = [None] * people, [None] * people
         kp, ks = r["kp"], r["kp_scores"]
         if len(kp) == 0:
             continue
-        body = ks[:, BODY].mean(1)
+        body = ks[:, body_joints].mean(1)
         cand = [k for k in np.argsort(-body * _height(kp)) if body[k] >= min_body]
         if not started:
             if len(cand) < people:

@@ -1,11 +1,15 @@
-// WebGL2 renderer: the video seen only through discs at the joints.
+// WebGL2 renderer: the whole video frame, moved, scaled and turned so the tracked joint stays at the canvas
+// centre (and, with a second joint, the link between them keeps its direction); black outside the frame.
 //
-// Every disc is pasted where it was cut, so all discs share one mapping from source pixels to canvas pixels
-// (canvas = zoom * source + offset). One full-canvas pass therefore draws them all: per pixel, the union of the
-// discs' antialiased coverage, then the video at the mapped position. The cost is one shader pass over the
-// canvas whatever the disc size.
-// Pixel conventions follow the earlier Python renderer: pixel (x, y) has its centre at integer (x, y),
-// y down, and a disc of radius r covers a pixel at distance d with clamp(r - d + 0.5, 0, 1).
+// Two passes, as viewer.py (render_frame, Exports._run) does on the CPU:
+// 1. frame(): per canvas pixel and view (one, or two overlaid), the source position (canvas = zoom * R(rot)
+//    source + offset, R a rotation, clockwise on screen), the video there, the frame's edge antialiased over one
+//    canvas px; where views overlap, their mean (weighted by that coverage); blended into an accumulation buffer,
+//    acc = mix(acc, frame, alpha). alpha 1: just the frame; below 1: a long exposure, where what moves on screen
+//    leaves a fading trail and what stands still (the tracked joint) stays sharp.
+// 2. present(): the accumulation on the canvas.
+// Pixel conventions follow viewer.py: pixel (x, y) has its centre at integer (x, y), y down; the frame covers
+// source px [-0.5, w - 0.5] x [-0.5, h - 0.5].
 
 const VERT = `#version 300 es
 void main() {
@@ -13,30 +17,42 @@ void main() {
   gl_Position = vec4(p, 0.0, 1.0);
 }`;
 
-const MAX_DISCS = 128;            // 13 per person; uniform vectors are plentiful (WebGL2 guarantees 224)
-const COMPOSITE = `#version 300 es
+const MAX_VIEWS = 2;
+const FRAME = `#version 300 es
 precision highp float;
 uniform sampler2D uSrc;
+uniform sampler2D uPrev;  // the accumulation so far
+uniform float uAlpha;     // weight of this frame (1: no trail)
 uniform vec2 uSrcSize;    // video size in source px (the original's, whatever size the texture is)
 uniform float uCanvasH;
-uniform float uZoom;
-uniform vec2 uOffset;     // canvas px = zoom * source px + offset
-uniform int uN;
-uniform vec3 uDiscs[${MAX_DISCS}];   // centre x, centre y, radius (canvas px)
-uniform vec3 uBg;
+uniform int uN;           // views, each the whole frame placed its own way:
+uniform mat2 uInv[${MAX_VIEWS}];     // canvas -> source: (zoom R)^-1
+uniform vec2 uOffset[${MAX_VIEWS}];  // canvas px = zoom * R source px + offset
+uniform float uZoom[${MAX_VIEWS}];
 out vec4 o;
 void main() {
   vec2 p = vec2(gl_FragCoord.x - 0.5, uCanvasH - gl_FragCoord.y - 0.5);
-  vec2 s = (p - uOffset) / uZoom;                       // source px
-  float keep = 1.0;
-  for (int j = 0; j < uN; j++) {
-    vec3 d = uDiscs[j];
-    keep *= 1.0 - clamp(d.z - distance(p, d.xy) + 0.5, 0.0, 1.0);
+  vec3 sum = vec3(0.0);
+  float cover = 0.0;
+  for (int k = 0; k < uN; k++) {
+    vec2 s = uInv[k] * (p - uOffset[k]);                // source px
+    vec2 q = abs(s - (uSrcSize - 1.0) * 0.5) - uSrcSize * 0.5;         // signed distance to the frame's edge
+    float sd = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);         // (source px, < 0 inside)
+    float a = clamp(0.5 - sd * uZoom[k], 0.0, 1.0);
+    if (a > 0.0) sum += textureLod(uSrc, (s + 0.5) / uSrcSize, 0.0).rgb * a;
+    cover += a;
   }
-  float a = 1.0 - keep;
-  vec3 c = uBg;
-  if (a > 0.0) c = mix(uBg, textureLod(uSrc, (s + 0.5) / uSrcSize, 0.0).rgb, a);   // edge: replicate
-  o = vec4(c, 1.0);
+  vec3 c = sum / max(cover, 1.0);                        // overlaid: the mean where they overlap
+  vec3 prev = texelFetch(uPrev, ivec2(gl_FragCoord.xy), 0).rgb;
+  o = vec4(mix(prev, c, uAlpha), 1.0);
+}`;
+
+const PRESENT = `#version 300 es
+precision highp float;
+uniform sampler2D uAcc;
+out vec4 o;
+void main() {
+  o = vec4(texelFetch(uAcc, ivec2(gl_FragCoord.xy), 0).rgb, 1.0);
 }`;
 
 function compile(gl, vs, fs) {
@@ -59,32 +75,53 @@ function compile(gl, vs, fs) {
   return { prog, loc };
 }
 
-function texture(gl) {
+function texture(gl, filter = gl.LINEAR) {
   const t = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, t);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);   // = replicate the edge
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   return t;
 }
 
-export class DiscRenderer {
+export class FrameRenderer {
   constructor(canvas) {
     const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, depth: false, stencil: false,
                                              premultipliedAlpha: false, preserveDrawingBuffer: false });
     if (!gl) throw new Error('WebGL2 is not available in this browser');
     this.gl = gl;
     this.canvas = canvas;
-    this.comp = compile(gl, VERT, COMPOSITE);
+    this.frameProg = compile(gl, VERT, FRAME);
+    this.presentProg = compile(gl, VERT, PRESENT);
     this.vao = gl.createVertexArray();
     this.video = texture(gl);
     this.size = [0, 0];            // video size
-    this.discBuf = new Float32Array(MAX_DISCS * 3);
     this.hasFrame = false;
+    // the accumulation: two float buffers, one read and the other written (in 8 bit a long trail would stop a few
+    // levels short of the picture and stay; without float render targets it is 8 bit all the same)
+    this.float = !!gl.getExtension('EXT_color_buffer_float');
+    this.resize(canvas.width, canvas.height);
   }
 
-  static get maxDiscs() { return MAX_DISCS; }
+  /** (Re)make the accumulation at w x h (black); the canvas is already that size. */
+  resize(w, h) {
+    const gl = this.gl;
+    for (const { t, fb } of this.acc ?? []) { gl.deleteTexture(t); gl.deleteFramebuffer(fb); }
+    this.acc = [0, 1].map(() => {
+      const t = texture(gl, gl.NEAREST);
+      if (this.float) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, w, h, 0, gl.RGBA, gl.FLOAT, null);
+      else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      const fb = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+      gl.clearColor(0, 0, 0, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      return { t, fb };
+    });
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    this.cur = 0;                  // which buffer holds the accumulation
+  }
 
   /** Upload the frame the video element shows now. */
   upload(video) {
@@ -100,39 +137,58 @@ export class DiscRenderer {
   }
 
   /**
-   * Draw one frame into the canvas.
-   * discs: Float32Array of (cx, cy, r) in canvas px; n: how many; zoom, offset: canvas = zoom * source + offset;
-   * bg: [r, g, b] 0-255.
+   * Blend the uploaded frame into the accumulation: acc = mix(acc, frame, alpha) (alpha 1: the frame alone).
+   * views (at most 2, overlaid): each { zoom, offset, rot }: the whole frame at canvas = zoom * R(rot) source +
+   * offset (rot in radians, clockwise on screen).
    */
-  render({ discs, n, zoom, offset, bg = [0, 0, 0] }) {
+  frame({ views, alpha = 1 }) {
     const gl = this.gl;
     const cw = this.canvas.width, ch = this.canvas.height;
+    const src = this.acc[this.cur], dst = this.acc[1 - this.cur];
     gl.bindVertexArray(this.vao);
     gl.disable(gl.BLEND);
-    if (!this.hasFrame) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.viewport(0, 0, cw, ch);
-      gl.clearColor(bg[0] / 255, bg[1] / 255, bg[2] / 255, 1);
-      gl.clear(gl.COLOR_BUFFER_BIT);
-      return;
-    }
-    const m = Math.min(n, MAX_DISCS);
-    this.discBuf.fill(0);
-    this.discBuf.set(discs.subarray(0, m * 3));
-    const { prog, loc } = this.comp;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fb);
     gl.viewport(0, 0, cw, ch);
+    if (!this.hasFrame) {
+      gl.clearColor(0, 0, 0, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+    } else {
+      const { prog, loc } = this.frameProg;
+      gl.useProgram(prog);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.video);
+      gl.uniform1i(loc.uSrc, 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, src.t);
+      gl.uniform1i(loc.uPrev, 1);
+      gl.uniform1f(loc.uAlpha, alpha);
+      gl.uniform2f(loc.uSrcSize, this.size[0], this.size[1]);
+      gl.uniform1f(loc.uCanvasH, ch);
+      const vs = views.slice(0, MAX_VIEWS);
+      gl.uniform1i(loc.uN, vs.length);
+      gl.uniformMatrix2fv(loc.uInv, false, vs.flatMap(({ zoom, rot = 0 }) => {
+        const c = Math.cos(rot) / zoom, s = Math.sin(rot) / zoom;
+        return [c, -s, s, c];                                      // R^T / zoom, column by column
+      }).concat(Array(4 * (MAX_VIEWS - vs.length)).fill(0)));
+      gl.uniform2fv(loc.uOffset, vs.flatMap((v) => v.offset).concat(Array(2 * (MAX_VIEWS - vs.length)).fill(0)));
+      gl.uniform1fv(loc.uZoom, vs.map((v) => v.zoom).concat(Array(MAX_VIEWS - vs.length).fill(1)));
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    this.cur = 1 - this.cur;
+  }
+
+  /** The accumulation on the canvas. */
+  present() {
+    const gl = this.gl;
+    const { prog, loc } = this.presentProg;
+    gl.bindVertexArray(this.vao);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, this.canvas.width, this.canvas.height);
     gl.useProgram(prog);
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.video);
-    gl.uniform1i(loc.uSrc, 0);
-    gl.uniform2f(loc.uSrcSize, this.size[0], this.size[1]);
-    gl.uniform1f(loc.uCanvasH, ch);
-    gl.uniform1f(loc.uZoom, zoom);
-    gl.uniform2f(loc.uOffset, offset[0], offset[1]);
-    gl.uniform1i(loc.uN, m);
-    gl.uniform3fv(loc.uDiscs, this.discBuf);
-    gl.uniform3f(loc.uBg, bg[0] / 255, bg[1] / 255, bg[2] / 255);
+    gl.bindTexture(gl.TEXTURE_2D, this.acc[this.cur].t);
+    gl.uniform1i(loc.uAcc, 0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 }
