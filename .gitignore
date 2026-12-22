@@ -9,3 +9,10 @@ __pycache__/
 outputs/
 data/
 .claude/worktrees/
+# the prepared clips are kept in git (video, poses, sound, detections); not the source downloads or light copies
+!.cache/videos/
+.cache/videos/*
+!.cache/videos/*.mp4
+!.cache/videos/*.npz
+!.cache/videos/*.m4a
+!.cache/videos/*.raw.pkl
