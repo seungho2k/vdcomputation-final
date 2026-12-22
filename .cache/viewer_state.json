@@ -1,0 +1,62 @@
+{
+ "g_seq": "speed_climbing_paris_2",
+ "g_zoom": 0.5,
+ "g_level": 3,
+ "g_track": "left_hip",
+ "g_align": "right_hip",
+ "g_align_angle": 90,
+ "g_align_angle2": 0,
+ "g_person": "left",
+ "g_split": false,
+ "g_split_top": "auto",
+ "g_split_bottom": "auto",
+ "g_trim_in": {
+  "table_tennis_paris_3": 0
+ },
+ "g_trim_out": {
+  "table_tennis_paris_3": 1099
+ },
+ "g_tracking": {
+  "speed_climbing_paris_2": {
+   "g_zoom": 0.5,
+   "g_level": 3,
+   "g_track": "left_hip",
+   "g_align": "right_hip",
+   "g_align_angle": 90,
+   "g_align_angle2": 0,
+   "g_person": "left",
+   "g_split": false,
+   "g_split_top": "auto",
+   "g_split_bottom": "auto"
+  },
+  "fencing_dakar": {
+   "g_zoom": 0.5,
+   "g_level": 3,
+   "g_track": "right_wrist",
+   "g_align": "right_elbow",
+   "g_align_angle": 90,
+   "g_align_angle2": 0,
+   "g_person": "right",
+   "g_split": false,
+   "g_split_top": "auto",
+   "g_split_bottom": "auto"
+  },
+  "table_tennis_paris_3": {
+   "g_zoom": 0.5,
+   "g_level": 3,
+   "g_track": "right_wrist",
+   "g_align": "right_elbow",
+   "g_align_angle": 0,
+   "g_align_angle2": 0,
+   "g_person": "right",
+   "g_split": false,
+   "g_split_top": "auto",
+   "g_split_bottom": "auto"
+  }
+ },
+ "g_trail": true,
+ "g_trail_s": 0.2,
+ "g_fps": 60,
+ "g_sound": true,
+ "g_points": false
+}
