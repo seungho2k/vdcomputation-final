@@ -1,5 +1,7 @@
 .venv/
-.cache/
+.cache/*
+# the viewer's panel settings (per clip tracking, trims) are kept in git
+!.cache/viewer_state.json
 __pycache__/
 *.pyc
 .DS_Store

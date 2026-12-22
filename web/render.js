@@ -1,10 +1,11 @@
-// WebGL2 renderer: the whole video frame, moved, scaled and turned so the tracked joint stays at the canvas
-// centre (and, with a second joint, the link between them keeps its direction); black outside the frame.
+// WebGL2 renderer: the whole video frame, moved, scaled, turned and stretched as the tracking level asks (the
+// tracked joint at the canvas centre; the link to a second joint keeps its direction, and at level 3 its length);
+// black outside the frame.
 //
 // Two passes, as viewer.py (render_frame, Exports._run) does on the CPU:
-// 1. frame(): per canvas pixel and view (one, or two overlaid), the source position (canvas = zoom * R(rot)
-//    source + offset, R a rotation, clockwise on screen), the video there, the frame's edge antialiased over one
-//    canvas px; where views overlap, their mean (weighted by that coverage); blended into an accumulation buffer,
+// 1. frame(): per canvas pixel and view (one, or two overlaid), the source position (canvas = M source + offset,
+//    M a 2x2 matrix: zoom, a turn clockwise on screen and a stretch), the video there, the frame's edge
+//    antialiased over about one canvas px; where views overlap, their mean (weighted by that coverage); blended into an accumulation buffer,
 //    acc = mix(acc, frame, alpha). alpha 1: just the frame; below 1: a long exposure, where what moves on screen
 //    leaves a fading trail and what stands still (the tracked joint) stays sharp.
 // 2. present(): the accumulation on the canvas.
@@ -26,9 +27,9 @@ uniform float uAlpha;     // weight of this frame (1: no trail)
 uniform vec2 uSrcSize;    // video size in source px (the original's, whatever size the texture is)
 uniform float uCanvasH;
 uniform int uN;           // views, each the whole frame placed its own way:
-uniform mat2 uInv[${MAX_VIEWS}];     // canvas -> source: (zoom R)^-1
-uniform vec2 uOffset[${MAX_VIEWS}];  // canvas px = zoom * R source px + offset
-uniform float uZoom[${MAX_VIEWS}];
+uniform mat2 uInv[${MAX_VIEWS}];     // canvas -> source: M^-1
+uniform vec2 uOffset[${MAX_VIEWS}];  // canvas px = M source px + offset
+uniform float uScale[${MAX_VIEWS}];  // canvas px per source px: sqrt|det M|
 out vec4 o;
 void main() {
   vec2 p = vec2(gl_FragCoord.x - 0.5, uCanvasH - gl_FragCoord.y - 0.5);
@@ -38,7 +39,7 @@ void main() {
     vec2 s = uInv[k] * (p - uOffset[k]);                // source px
     vec2 q = abs(s - (uSrcSize - 1.0) * 0.5) - uSrcSize * 0.5;         // signed distance to the frame's edge
     float sd = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);         // (source px, < 0 inside)
-    float a = clamp(0.5 - sd * uZoom[k], 0.0, 1.0);
+    float a = clamp(0.5 - sd * uScale[k], 0.0, 1.0);
     if (a > 0.0) sum += textureLod(uSrc, (s + 0.5) / uSrcSize, 0.0).rgb * a;
     cover += a;
   }
@@ -138,8 +139,8 @@ export class FrameRenderer {
 
   /**
    * Blend the uploaded frame into the accumulation: acc = mix(acc, frame, alpha) (alpha 1: the frame alone).
-   * views (at most 2, overlaid): each { zoom, offset, rot }: the whole frame at canvas = zoom * R(rot) source +
-   * offset (rot in radians, clockwise on screen).
+   * views (at most 2, overlaid): each { m, offset }: the whole frame at canvas = M source + offset, m = [M00,
+   * M01, M10, M11] (row by row).
    */
   frame({ views, alpha = 1 }) {
     const gl = this.gl;
@@ -166,12 +167,13 @@ export class FrameRenderer {
       gl.uniform1f(loc.uCanvasH, ch);
       const vs = views.slice(0, MAX_VIEWS);
       gl.uniform1i(loc.uN, vs.length);
-      gl.uniformMatrix2fv(loc.uInv, false, vs.flatMap(({ zoom, rot = 0 }) => {
-        const c = Math.cos(rot) / zoom, s = Math.sin(rot) / zoom;
-        return [c, -s, s, c];                                      // R^T / zoom, column by column
+      gl.uniformMatrix2fv(loc.uInv, false, vs.flatMap(({ m: [a, b, c, d] }) => {
+        const det = a * d - b * c;
+        return [d / det, -c / det, -b / det, a / det];             // M^-1, column by column
       }).concat(Array(4 * (MAX_VIEWS - vs.length)).fill(0)));
       gl.uniform2fv(loc.uOffset, vs.flatMap((v) => v.offset).concat(Array(2 * (MAX_VIEWS - vs.length)).fill(0)));
-      gl.uniform1fv(loc.uZoom, vs.map((v) => v.zoom).concat(Array(MAX_VIEWS - vs.length).fill(1)));
+      gl.uniform1fv(loc.uScale, vs.map(({ m: [a, b, c, d] }) => Math.sqrt(Math.abs(a * d - b * c)))
+        .concat(Array(MAX_VIEWS - vs.length).fill(1)));
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);

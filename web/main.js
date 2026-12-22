@@ -1,6 +1,7 @@
-// The viewer: the clip plays in a <video> element and render.js draws its whole frame on the canvas, moved,
-// scaled and turned so the tracked joint stays at the canvas centre (and, with a second joint, the link between
-// the two keeps its direction on screen). This file holds the panels (clip and export top left, the rest on the
+// The viewer: the clip plays in a <video> element and render.js draws its whole frame on the canvas, placed by
+// the tracking level: 0 held still, 1 moved so the tracked joint stays at the canvas centre, 2 also turned so the
+// link to a second joint keeps its direction on screen, 3 also stretched along that link so it keeps its median
+// length (both of its ends stand still). This file holds the panels (clip and export top left, the rest on the
 // right), the playback bar under the picture, clip loading and export. The background is black.
 //
 // Frame sync: requestVideoFrameCallback reports the presentation time of each frame the browser shows; the
@@ -17,7 +18,6 @@ import { Sound } from './sound.js';
 // export's scale relative to the height (SCALE: canvas px per export px), so fullscreen shows more at the sides
 const EXPORT_W = 1080, EXPORT_H = 1350;
 let W = EXPORT_W, H = EXPORT_H, CX = W / 2, CY = H / 2, SCALE = 1;
-const HIPS = [11, 12];
 const video = document.getElementById('video');
 const canvas = document.getElementById('view');
 const pointsCanvas = document.getElementById('points');   // the tracked points (not exported)
@@ -51,7 +51,7 @@ const SEQS = lib.clips;
 const DEFAULTS = {
   g_seq: SEQS.includes('tt_best_rally') ? 'tt_best_rally' : SEQS[0],
   g_zoom: 1,
-  g_track: 'hip', g_align: 'off', g_align_angle: 0, g_align_angle2: 0, g_person: '',
+  g_level: 1, g_track: 'hip', g_align: 'nose', g_align_angle: 0, g_align_angle2: 0, g_person: '',
   g_split: false, g_split_top: 'auto', g_split_bottom: 'auto',
   g_trim_in: {}, g_trim_out: {},                      // per clip: the first and last frame played and exported
   g_tracking: {},                                     // per clip: its Tracking settings (TRACKING_KEYS)
@@ -61,11 +61,11 @@ const DEFAULTS = {
   g_points: false,                                    // the tracked points over the picture (page only)
 };
 const RANGES = {
-  g_zoom: [0.1, 6], g_align_angle: [-180, 180], g_align_angle2: [-180, 180], g_trail_s: [0.05, 5], g_fps: [1, 60]
+  g_zoom: [0.1, 6], g_level: [0, 3], g_align_angle: [-180, 180], g_align_angle2: [-180, 180], g_trail_s: [0.05, 5], g_fps: [1, 60]
 };
 // the Tracking panel's settings: kept per clip in g_tracking[clip] and copied to the flat keys (which the
 // drawing and the export read) when a clip is loaded
-const TRACKING_KEYS = ['g_zoom', 'g_track', 'g_align', 'g_align_angle', 'g_align_angle2', 'g_person', 'g_split',
+const TRACKING_KEYS = ['g_zoom', 'g_level', 'g_track', 'g_align', 'g_align_angle', 'g_align_angle2', 'g_person', 'g_split',
                        'g_split_top', 'g_split_bottom'];
 const S = { ...DEFAULTS };
 
@@ -91,8 +91,7 @@ function validValue(k, v) {
     }
   }
   if (!SEQS.includes(S.g_seq)) S.g_seq = DEFAULTS.g_seq;
-  if (!trackOptions().includes(S.g_track)) S.g_track = trackOptions()[0];
-  if (!alignOptions().includes(S.g_align)) S.g_align = 'off';
+  Object.assign(S, levelled(saved));
   if (!S.g_tracking[S.g_seq]) storeTracking();         // the settings from before they were kept per clip
 }
 
@@ -105,8 +104,18 @@ function storeTracking() {
 function restoreTracking(seq) {
   const kept = S.g_tracking[seq] ?? {};
   for (const k of TRACKING_KEYS) S[k] = validValue(k, kept[k]) ?? DEFAULTS[k];
-  if (!trackOptions().includes(S.g_track)) S.g_track = trackOptions()[0];
-  if (!alignOptions().includes(S.g_align)) S.g_align = 'off';
+  Object.assign(S, levelled(kept));
+}
+
+/** g_level, g_track and g_align from settings t, valid. Settings from before the levels: track `fixed` is level
+ *  0, a second joint level 2, else 1 (align `off`: a default joint). As in viewer.py level_of. */
+function levelled(t) {
+  const joints = TRACK_JOINTS.map((j) => COCO[j]);
+  let level = Number.isFinite(t.g_level) ? clamp(Math.round(t.g_level), 0, 3)
+    : t.g_track === 'fixed' ? 0 : joints.includes(t.g_align) && t.g_align !== t.g_track ? 2 : 1;
+  const track = joints.includes(t.g_track) ? t.g_track : 'hip';
+  const align = joints.includes(t.g_align) ? t.g_align : track === 'nose' ? 'hip' : 'nose';
+  return { g_level: level, g_track: track, g_align: align };
 }
 
 /** The clip's trim [first, last] frame, both kept (default: the whole clip). As in viewer.py trim_of. */
@@ -116,15 +125,14 @@ function trimOf(c) {
   return [first, clamp(Number.isFinite(b) ? Math.trunc(b) : c.n - 1, first, c.n - 1)];
 }
 
-/** What can be tracked: a joint, or `fixed`. */
+/** What can be tracked, and the second joint: a joint. */
 function trackOptions() {
-  return [...TRACK_JOINTS.map((j) => COCO[j]), 'fixed'];
+  return TRACK_JOINTS.map((j) => COCO[j]);
 }
+const alignOptions = trackOptions;
 
-/** What can set the rotation: `off`, or a joint. */
-function alignOptions() {
-  return ['off', ...TRACK_JOINTS.map((j) => COCO[j])];
-}
+// the tracking levels, as the panel names them (g_level: the index)
+const LEVELS = ['0 · frame still', '1 · move', '2 · move + turn', '3 · move + turn + stretch'];
 
 let saveTimer = 0;
 function save() {
@@ -168,17 +176,23 @@ const ui = {};
     hint: "Canvas px per px of the clip (1: the clip's own size; two people: both pictures alike).",
     onChange: (v) => set('g_zoom', v),
   });
+  ui.level = f.select('level', {
+    options: LEVELS, value: LEVELS[S.g_level],
+    hint: '0: the frame held still at the centre. 1: moved so the tracked joint stays at the centre (no turning). '
+        + '2: also turned so the link from the tracked joint to the second one keeps one direction on screen. '
+        + '3: also stretched along that link so it keeps its length (its median over the clip): both of its ends '
+        + 'stand still on screen.',
+    onChange: (v) => set('g_level', Math.max(LEVELS.indexOf(v), 0), () => { rebuild(); showAlign(); }),
+  });
   ui.track = f.select('track', {
     options: trackOptions(), value: S.g_track,
-    hint: "This point stays at the canvas centre (hip: the midpoint of the two hips); fixed: the clip's mean hip "
-        + 'position.',
+    hint: 'Levels 1-3: this point stays at the canvas centre (hip: the midpoint of the two hips).',
     onChange: (v) => set('g_track', v, () => { rebuild(); showAlign(); }),
   });
   ui.align = f.select('align to', {
     options: alignOptions(), value: S.g_align,
-    hint: 'A second joint: the picture turns so that the link from the tracked joint to this one keeps one '
-        + 'direction on screen (the link stands still; the rest of the picture turns and moves). '
-        + 'off: no turning. Needs a tracked joint (not fixed).',
+    hint: 'Levels 2-3: the second joint. The picture turns so that the link from the tracked joint to this one '
+        + 'keeps one direction on screen (and at level 3 one length). Not the tracked joint itself.',
     onChange: (v) => set('g_align', v, () => { rebuild(); showAlign(); }),
   });
   ui.alignAngle = f.slider('link angle °', {
@@ -387,21 +401,23 @@ for (const [el, which] of [[bar.trimIn, 'in'], [bar.trimOut, 'out']]) {
   el.addEventListener('dblclick', () => resetTrim());
 }
 
-/** The link angle only matters while aligning; aligning needs a tracked joint other than the second one. */
+/** The track joint matters from level 1, the second joint and the link angle from level 2 (and need a second
+ *  joint other than the tracked one). */
 function showAlign() {
-  const on = S.g_align !== 'off', two = S.g_split && (clip?.P ?? 1) > 1;
-  ui.alignAngle.visible = on;
+  const on = S.g_level >= 2, two = S.g_split && (clip?.P ?? 1) > 1;
+  ui.track.disabled = S.g_level === 0;
+  ui.align.visible = ui.alignAngle.visible = on;
   ui.alignAngle.label = two ? 'link angle upper °' : 'link angle °';
   ui.alignAngle2.visible = on && two;
-  ui.align.disabled = S.g_track === 'fixed';
-  ui.alignAngle.disabled = ui.alignAngle2.disabled = S.g_track === 'fixed' || S.g_align === S.g_track;
+  ui.alignAngle.disabled = ui.alignAngle2.disabled = S.g_align === S.g_track;
 }
-ui.alignAngle.visible = S.g_align !== 'off';                 // showAlign() once a clip is there
+ui.track.disabled = S.g_level === 0;                          // showAlign() once a clip is there
+ui.align.visible = ui.alignAngle.visible = S.g_level >= 2;
 ui.alignAngle2.visible = false;
 
-/** A second joint is set and can be used (a tracked joint that is not it). */
+/** The level turns the picture and the second joint can be used (not the tracked joint). */
 function aligning() {
-  return S.g_align !== 'off' && S.g_track !== 'fixed' && S.g_align !== S.g_track;
+  return S.g_level >= 2 && S.g_align !== S.g_track;
 }
 
 function showExposure() {
@@ -475,7 +491,7 @@ function draw(fresh = false) {
   const i = clamp(cur, 0, c.nk - 1), sample = Math.floor(i * f / c.fps + 1e-9);
   const take = fresh && (sample !== hold.sample || c.seq !== hold.seq);
   if (!take && c.seq !== hold.seq) { renderer.present(); drawPoints(); return; }  // the texture: another clip
-  const key = [S.g_zoom, S.g_track, S.g_align, S.g_align_angle, S.g_align_angle2, S.g_person, S.g_split,
+  const key = [S.g_zoom, S.g_level, S.g_track, S.g_align, S.g_align_angle, S.g_align_angle2, S.g_person, S.g_split,
                S.g_split_top, S.g_split_bottom].join('|');
   if (take || key !== hold.key) {
     let steps = 1;
@@ -496,11 +512,19 @@ function draw(fresh = false) {
   drawPoints();
 }
 
-/** How view v places frame j: canvas = z R (source - anchor) + the view's centre. */
+/** How view v places frame j: canvas = M (source - anchor) + the view's centre, M = z R(rot) K, K the stretch by
+ *  k along the link (level 3). m = [M00, M01, M10, M11]. As in viewer.py linear_of. */
 function placement(v, j) {
   const z = S.g_zoom * SCALE, ax = v.anchor[2 * j], ay = v.anchor[2 * j + 1];
   const rot = v.rot[j], cs = Math.cos(rot), sn = Math.sin(rot);
-  return { zoom: z, rot, offset: [CX - z * (cs * ax - sn * ay), centreY(v) - z * (sn * ax + cs * ay)] };
+  let m = [z * cs, -z * sn, z * sn, z * cs];
+  const k = v.stretch ? v.stretch[j] : 1;
+  if (k !== 1) {
+    const dx = v.link[2 * j], dy = v.link[2 * j + 1], l = Math.hypot(dx, dy), ux = dx / l, uy = dy / l;
+    const K = [1 + (k - 1) * ux * ux, (k - 1) * ux * uy, (k - 1) * ux * uy, 1 + (k - 1) * uy * uy];
+    m = [m[0] * K[0] + m[1] * K[2], m[0] * K[1] + m[1] * K[3], m[2] * K[0] + m[3] * K[2], m[2] * K[1] + m[3] * K[3]];
+  }
+  return { m, offset: [CX - (m[0] * ax + m[1] * ay), centreY(v) - (m[2] * ax + m[3] * ay)] };
 }
 
 /** The tracked points over the picture (g_points): each view's person in the frame the picture holds, placed as
@@ -512,9 +536,8 @@ function drawPoints() {
   if (!S.g_points || !c?.views || c.seq !== hold.seq || hold.frame < 0) return;
   const j = clamp(hold.frame, 0, c.nk - 1);
   for (const v of c.views) {
-    const { zoom: z, rot, offset: [ox, oy] } = placement(v, j);
-    const cs = Math.cos(rot), sn = Math.sin(rot);
-    const at = (sx, sy) => [z * (cs * sx - sn * sy) + ox, z * (sn * sx + cs * sy) + oy];
+    const { m, offset: [ox, oy] } = placement(v, j);
+    const at = (sx, sy) => [m[0] * sx + m[1] * sy + ox, m[2] * sx + m[3] * sy + oy];
     const pts = [];
     for (let k = 0; k < J; k++) {
       const o = ((j * c.P + v.p) * J + k) * 2, sx = c.kp[o], sy = c.kp[o + 1];
@@ -579,30 +602,65 @@ function fillNaN(a, n) {
   return out;
 }
 
-/** Every view's tracking: the point kept at its centre in every frame (hips midpoint, a joint, or the clip's mean
- *  hips), the second joint and the rotation, for the view's person. */
+/** Every view's tracking, for the view's person and the level: the point kept at its centre in every frame (the
+ *  frame's centre at level 0, else the tracked joint), the second joint, the link to it, the rotation and the
+ *  stretch. As in viewer.py anchor_of, link_of, rotation_of and stretch_of. */
 function rebuild() {
   const c = clip;
   if (!c) return;
   c.views = viewPeople(c).map((v) => {
-    const mean = (joints) => meanOf(c, v.p, joints);
-    const hips = mean(HIPS);
-    let anchor = hips;
-    if (S.g_track === 'fixed') {
-      let mx = 0, my = 0;
-      for (let i = 0; i < c.nk; i++) { mx += hips[2 * i]; my += hips[2 * i + 1]; }
+    const mean = (joints, fill) => meanOf(c, v.p, joints, fill);
+    const track = [COCO.indexOf(S.g_track)];
+    let anchor;
+    if (S.g_level === 0) {
+      const [w, h] = c.size;
       anchor = new Float64Array(2 * c.nk);
-      for (let i = 0; i < c.nk; i++) { anchor[2 * i] = mx / c.nk; anchor[2 * i + 1] = my / c.nk; }
-    } else if (COCO.includes(S.g_track)) {
-      anchor = mean([COCO.indexOf(S.g_track)]);
+      for (let i = 0; i < c.nk; i++) { anchor[2 * i] = (w - 1) / 2; anchor[2 * i + 1] = (h - 1) / 2; }
+    } else {
+      anchor = mean(track);
     }
-    const alignPts = aligning() && COCO.includes(S.g_align) ? mean([COCO.indexOf(S.g_align)]) : null;
-    return { ...v, anchor, alignPts, rot: rotationOf(c, anchor, alignPts, v.angle) };
+    const alignPts = aligning() ? mean([COCO.indexOf(S.g_align)]) : null;
+    const link = alignPts ? linkOf(c, anchor, alignPts) : null;
+    const stretch = S.g_level >= 3 && link
+      ? stretchOf(link, mean(track, false), mean([COCO.indexOf(S.g_align)], false)) : null;
+    return { ...v, anchor, alignPts, link, stretch, rot: rotationOf(c, link, v.angle) };
   });
 }
 
-/** (n, 2) the mean of person p's given joints in every frame, gaps filled. */
-function meanOf(c, p, joints) {
+/** (n, 2) the link from the tracked joint to the second one in every frame; frames where the two coincide hold
+ *  the nearest other frame's. null when it is never known. */
+function linkOf(c, anchor, b) {
+  const nk = c.nk, d = new Float64Array(2 * nk);
+  for (let i = 0; i < nk; i++) {
+    const dx = b[2 * i] - anchor[2 * i], dy = b[2 * i + 1] - anchor[2 * i + 1], ok = Math.hypot(dx, dy) > 1e-3;
+    d[2 * i] = ok ? dx : NaN;
+    d[2 * i + 1] = ok ? dy : NaN;
+  }
+  const f = fillNaN(d, nk);
+  return f.some((x) => x !== 0) ? f : null;
+}
+
+/** (n,) level 3: the stretch along the link in every frame so it keeps its median length over the frames where
+ *  both joints are seen (a, b: unfilled), within [1 / MAX_STRETCH, MAX_STRETCH]. null: never seen. */
+const MAX_STRETCH = 10;
+function stretchOf(link, a, b) {
+  const n = link.length / 2, seen = [];
+  for (let i = 0; i < n; i++) {
+    const l = Math.hypot(b[2 * i] - a[2 * i], b[2 * i + 1] - a[2 * i + 1]);
+    if (Number.isFinite(l) && l > 1e-3) seen.push(l);
+  }
+  if (!seen.length) return null;
+  seen.sort((x, y) => x - y);
+  const h = seen.length >> 1, med = seen.length % 2 ? seen[h] : (seen[h - 1] + seen[h]) / 2;
+  const k = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    k[i] = clamp(med / Math.hypot(link[2 * i], link[2 * i + 1]), 1 / MAX_STRETCH, MAX_STRETCH);
+  }
+  return k;
+}
+
+/** (n, 2) the mean of person p's given joints in every frame, gaps filled (fill false: NaN where none is seen). */
+function meanOf(c, p, joints, fill = true) {
   const { kp, P, nk } = c;
   const out = new Float64Array(2 * nk);
   for (let i = 0; i < nk; i++) {
@@ -614,26 +672,16 @@ function meanOf(c, p, joints) {
     out[2 * i] = m ? sx / m : NaN;
     out[2 * i + 1] = m ? sy / m : NaN;
   }
-  return fillNaN(out, nk);
+  return fill ? fillNaN(out, nk) : out;
 }
 
-/** The picture's rotation (radians, clockwise on screen) in every frame: with a second joint (g_align), the link
- *  from the tracked joint to it keeps one direction on screen: `angle` degrees clockwise from straight up. Frames
- *  where the direction is unknown hold the nearest known one. b: the second joint in every frame (null: no second
- *  joint usable, no turning). As in viewer.py rotation_of. */
-function rotationOf(c, anchor, b, angle) {
+/** The picture's rotation (radians, clockwise on screen) in every frame: the link (linkOf) keeps one direction on
+ *  screen, `angle` degrees clockwise from straight up. Zeros without a link. As in viewer.py rotation_of. */
+function rotationOf(c, link, angle) {
   const nk = c.nk, rot = new Float64Array(nk);
-  if (!b) return rot;
-  const u = new Float64Array(2 * nk);
-  for (let i = 0; i < nk; i++) {
-    const dx = b[2 * i] - anchor[2 * i], dy = b[2 * i + 1] - anchor[2 * i + 1], l = Math.hypot(dx, dy);
-    u[2 * i] = l > 1e-3 ? dx / l : NaN;                 // unit direction; none where the two coincide
-    u[2 * i + 1] = l > 1e-3 ? dy / l : NaN;
-  }
-  const f = fillNaN(u, nk);
-  if (f.every((v) => v === 0)) return rot;             // never known
+  if (!link) return rot;
   const target = (angle - 90) * Math.PI / 180;           // 0° = up on screen (y down: -90°)
-  for (let i = 0; i < nk; i++) rot[i] = target - Math.atan2(f[2 * i + 1], f[2 * i]);
+  for (let i = 0; i < nk; i++) rot[i] = target - Math.atan2(link[2 * i + 1], link[2 * i]);
   return rot;
 }
 
@@ -689,6 +737,7 @@ async function openClip(token) {
   const q = `seq=${encodeURIComponent(seq)}`;
   status(`loading ${label} …`);
   restoreTracking(seq);
+  ui.level.value = LEVELS[S.g_level];
   for (const [u, k] of [[ui.zoom, 'g_zoom'], [ui.track, 'g_track'], [ui.align, 'g_align'],
                         [ui.alignAngle, 'g_align_angle'], [ui.alignAngle2, 'g_align_angle2'], [ui.split, 'g_split']]) {
     u.value = S[k];
@@ -708,7 +757,7 @@ async function openClip(token) {
   if (token !== loadToken) return;
   const P = meta.persons.length, nk = kp.length / (P * J * 2);
   const c = {
-    seq, label, kp, P, nk, persons: meta.persons, info: meta.info, hasAudio: meta.has_audio,
+    seq, label, kp, P, nk, persons: meta.persons, size: meta.size, info: meta.info, hasAudio: meta.has_audio,
     fps: meta.fps, vfps: meta.video_fps > 0 ? meta.video_fps : meta.fps,
     n: meta.frames > 0 ? Math.min(nk, meta.frames) : nk,     // keypoints can run a frame past the video
   };

@@ -196,8 +196,9 @@ def fill_nan(a: np.ndarray) -> np.ndarray:
     return a[pick]
 
 
-def joint_series(clip: dict, state: dict, joints) -> np.ndarray:
-    """(n, 2) mean of the given joints of the tracked person in every frame, gaps filled."""
+def joint_series(clip: dict, state: dict, joints, fill: bool = True) -> np.ndarray:
+    """(n, 2) mean of the given joints of the tracked person in every frame, gaps filled (fill=False: NaN where
+    none of them is seen)."""
     uv = clip["uv"]
     who = clip["persons"].index(state.get("g_person")) if state.get("g_person") in clip["persons"] else 0
     pts = uv[:, who, list(joints)].astype(np.float64)        # (n, k, 2)
@@ -205,25 +206,42 @@ def joint_series(clip: dict, state: dict, joints) -> np.ndarray:
     m = ok.sum(1)
     mean = np.where(ok[..., None], pts, 0).sum(1) / np.maximum(m, 1)[:, None]
     mean[m == 0] = np.nan
-    return fill_nan(mean)
+    return fill_nan(mean) if fill else mean
+
+
+# tracking levels (g_level): 0 the frame held still (its centre at the view's centre), 1 the tracked joint held at
+# the centre (moved only), 2 also turned so the link to the second joint (g_align) keeps one direction, 3 also
+# stretched along that link so it keeps its median length: both of its ends stand still on screen
+MAX_STRETCH = 10.0           # level 3: the stretch along the link is kept within [1 / this, this]
+
+
+def level_of(state: dict) -> int:
+    """The tracking level (0-3). A state from before the levels: `fixed` 0, a second joint 2, else 1. As in
+    web/main.js."""
+    v = state.get("g_level")
+    if isinstance(v, (int, float)) and math.isfinite(v):
+        return min(max(int(round(v)), 0), 3)
+    if state.get("g_track") == "fixed":
+        return 0
+    return 2 if state.get("g_align", "off") in JOINTS and state.get("g_align") != state.get("g_track") else 1
 
 
 def anchor_of(clip: dict, state: dict) -> np.ndarray:
-    """(n, 2) source point kept at the canvas centre in every frame: the tracked joint (or hips midpoint) of
-    the tracked person, or their mean hips position for `fixed`."""
-    hips = joint_series(clip, state, HIPS)
+    """(n, 2) source point kept at the view's centre in every frame: the frame's centre at level 0, else the
+    tracked joint (or hips midpoint) of the tracked person."""
+    n = len(clip["uv"])
+    if level_of(state) == 0:
+        w, h = clip["size"]
+        return np.tile([(w - 1) / 2, (h - 1) / 2], (n, 1)).astype(np.float64)
     track = state.get("g_track", "hip")
-    if track == "fixed":
-        return np.broadcast_to(hips.mean(0), hips.shape).copy()
-    if track in JOINTS:
-        return joint_series(clip, state, [JOINTS.index(track)])
-    return hips
+    return joint_series(clip, state, [JOINTS.index(track)] if track in JOINTS else HIPS)
 
 
 def aligning(state: dict) -> bool:
-    """A second joint (g_align) is set and can be used: a tracked joint that is not it. As in web/main.js."""
+    """The level turns the picture (2 or 3) and the second joint (g_align) is a joint other than the tracked one.
+    As in web/main.js."""
     align, track = state.get("g_align", "off"), state.get("g_track", "hip")
-    return align in JOINTS and track != "fixed" and align != track
+    return level_of(state) >= 2 and align in JOINTS and align != track
 
 
 def align_points(clip: dict, state: dict) -> np.ndarray | None:
@@ -231,22 +249,52 @@ def align_points(clip: dict, state: dict) -> np.ndarray | None:
     return joint_series(clip, state, [JOINTS.index(state["g_align"])]) if aligning(state) else None
 
 
-def rotation_of(clip: dict, state: dict, anchor: np.ndarray) -> np.ndarray:
-    """(n,) rotation of the picture (radians, clockwise on screen) in every frame. With g_align a joint, the link
-    from the tracked joint to it keeps one direction on screen: g_align_angle degrees clockwise from straight up. Frames where the direction is unknown hold the nearest known one. Zeros when
-    off, when tracking is `fixed`, or when g_align is the tracked joint. As in web/main.js rotationOf."""
-    n, b = len(anchor), align_points(clip, state)
-    if b is None or not n:
-        return np.zeros(n)
+def link_of(clip: dict, state: dict, anchor: np.ndarray) -> np.ndarray | None:
+    """(n, 2) the link from the tracked joint to the second one in every frame (source px); frames where the two
+    coincide hold the nearest other frame's. None without a second joint or when it is never known."""
+    b = align_points(clip, state)
+    if b is None or not len(anchor):
+        return None
     d = b - anchor
-    length = np.linalg.norm(d, axis=1, keepdims=True)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        u = np.where(length > 1e-3, d / length, np.nan)        # unit direction; none where the two coincide
-    u = fill_nan(u)
-    if not np.isfinite(u).all() or not (np.abs(u).sum(1) > 0).any():
-        return np.zeros(n)
+    d[~(np.linalg.norm(d, axis=1) > 1e-3)] = np.nan
+    d = fill_nan(d)
+    return d if (np.abs(d).sum(1) > 0).any() else None
+
+
+def rotation_of(clip: dict, state: dict, link: np.ndarray | None) -> np.ndarray:
+    """(n,) rotation of the picture (radians, clockwise on screen) in every frame: the link keeps one direction on
+    screen, g_align_angle degrees clockwise from straight up. Zeros without a link. As in web/main.js rotationOf."""
+    if link is None:
+        return np.zeros(len(clip["uv"]))
     target = math.radians(float(state.get("g_align_angle", 0)) - 90)    # 0° = up on screen (y down: -90°)
-    return target - np.arctan2(u[:, 1], u[:, 0])
+    return target - np.arctan2(link[:, 1], link[:, 0])
+
+
+def stretch_of(clip: dict, state: dict, link: np.ndarray | None) -> np.ndarray:
+    """(n,) level 3: the picture's stretch along the link in every frame, so the link keeps its median length over
+    the frames where both joints are seen (within MAX_STRETCH); ones otherwise. As in web/main.js stretchOf."""
+    n = len(clip["uv"])
+    if level_of(state) < 3 or link is None:
+        return np.ones(n)
+    track = state.get("g_track", "hip")
+    a = joint_series(clip, state, [JOINTS.index(track)] if track in JOINTS else HIPS, fill=False)
+    b = joint_series(clip, state, [JOINTS.index(state["g_align"])], fill=False)
+    seen = np.linalg.norm(b - a, axis=1)
+    seen = seen[np.isfinite(seen) & (seen > 1e-3)]
+    if not len(seen):
+        return np.ones(n)
+    return np.clip(float(np.median(seen)) / np.linalg.norm(link, axis=1), 1 / MAX_STRETCH, MAX_STRETCH)
+
+
+def linear_of(z: float, rot: float, k: float, d) -> np.ndarray:
+    """2x2: canvas = this (source - anchor) + centre: z R(rot) K, K the stretch by k along the link d (source
+    px; none when k is 1). As in web/main.js placement."""
+    c, s = math.cos(rot), math.sin(rot)
+    m = z * np.array([[c, -s], [s, c]])
+    if k != 1:
+        u = np.asarray(d, np.float64) / np.linalg.norm(d)
+        m = m @ (np.eye(2) + (k - 1) * np.outer(u, u))
+    return m
 
 
 def views_of(clip: dict, state: dict) -> list[dict]:
@@ -270,24 +318,27 @@ def views_of(clip: dict, state: dict) -> list[dict]:
     return [dict(state={**state, "g_person": persons[top]}, cy=up), dict(state=lower, cy=down)]
 
 
-def render_frame(rgb: np.ndarray, zoom: float, offset, rot: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
-    """One view of the page's frame shader on the CPU: the whole frame at canvas = zoom * R(rot) source + offset
-    (R turns clockwise on screen), pixel centres at integers, bilinear sampling; the frame covers source px
-    [-0.5, w - 0.5] x [-0.5, h - 0.5], its edge antialiased over one canvas px. Returns the colour times that coverage (float32, 0-255; black outside) and the coverage (overlay: overlay_views)."""
+def render_frame(rgb: np.ndarray, m: np.ndarray, offset) -> tuple[np.ndarray, np.ndarray]:
+    """One view of the page's frame shader on the CPU: the whole frame at canvas = m source + offset (m a 2x2
+    matrix: zoom, turn and stretch), pixel centres at integers, bilinear sampling; the frame covers source px
+    [-0.5, w - 0.5] x [-0.5, h - 0.5], its edge antialiased over about one canvas px (source px times
+    sqrt|det m|). Returns the colour times that coverage (float32, 0-255; black outside) and the coverage
+    (overlay: overlay_views)."""
     h, w = rgb.shape[:2]
-    c, s = zoom * math.cos(rot), zoom * math.sin(rot)
-    m = np.float32([[c, -s, offset[0]], [s, c, offset[1]]])
-    warped = cv2.warpAffine(rgb, m, (CANVAS_W, CANVAS_H), flags=cv2.INTER_LINEAR,
+    m = np.asarray(m, np.float64)
+    aff = np.float32([[m[0, 0], m[0, 1], offset[0]], [m[1, 0], m[1, 1], offset[1]]])
+    warped = cv2.warpAffine(rgb, aff, (CANVAS_W, CANVAS_H), flags=cv2.INTER_LINEAR,
                             borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
     # coverage: the signed distance of each canvas pixel's source position to the frame's edge
+    inv = np.linalg.inv(m).astype(np.float32)
     px = np.arange(CANVAS_W, dtype=np.float32)[None, :] - np.float32(offset[0])
     py = np.arange(CANVAS_H, dtype=np.float32)[:, None] - np.float32(offset[1])
-    sx = (c * px + s * py) / np.float32(zoom * zoom)                # (zoom R)^-1 = R^T / zoom
-    sy = (-s * px + c * py) / np.float32(zoom * zoom)
+    sx = inv[0, 0] * px + inv[0, 1] * py
+    sy = inv[1, 0] * px + inv[1, 1] * py
     qx = np.abs(sx - (w - 1) / 2) - w / 2
     qy = np.abs(sy - (h - 1) / 2) - h / 2
     sd = np.hypot(np.maximum(qx, 0), np.maximum(qy, 0)) + np.minimum(np.maximum(qx, qy), 0)
-    a = np.clip(0.5 - sd * zoom, 0, 1)
+    a = np.clip(0.5 - sd * np.float32(math.sqrt(abs(np.linalg.det(m)))), 0, 1)
     return warped * a[..., None], a
 
 
@@ -373,7 +424,9 @@ class Exports:
             views = views_of(clip, state)
             for v in views:
                 v["anchor"] = anchor_of(clip, v["state"])
-                v["rots"] = rotation_of(clip, v["state"], v["anchor"])
+                v["link"] = link_of(clip, v["state"], v["anchor"])
+                v["rots"] = rotation_of(clip, v["state"], v["link"])
+                v["stretch"] = stretch_of(clip, v["state"], v["link"])
                 v["z"] = float(state["g_zoom"])                # canvas px per source px, the same for all
             fps = min(float(state.get("g_fps", 60)), clip["fps"])
             trail = bool(state.get("g_trail"))
@@ -397,13 +450,13 @@ class Exports:
                     taken = sample
                     rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
                     parts = []
-                    for v in views:                            # canvas = z R (source - anchor) + the view's centre
+                    for v in views:                            # canvas = m (source - anchor) + the view's centre
                         f = min(i, len(v["anchor"]) - 1)
-                        rot, z = float(v["rots"][f]), v["z"]
-                        c, s = math.cos(rot), math.sin(rot)
+                        k = float(v["stretch"][f])
+                        m = linear_of(v["z"], float(v["rots"][f]), k, v["link"][f] if k != 1 else None)
                         ax, ay = v["anchor"][f]
-                        offset = (CANVAS_W / 2 - z * (c * ax - s * ay), v["cy"] - z * (s * ax + c * ay))
-                        parts.append(render_frame(rgb, z, offset, rot))
+                        offset = (CANVAS_W / 2 - (m[0, 0] * ax + m[0, 1] * ay), v["cy"] - (m[1, 0] * ax + m[1, 1] * ay))
+                        parts.append(render_frame(rgb, m, offset))
                     img = overlay_views(parts)
                     acc = img if acc is None or alpha >= 1 else acc + (img - acc) * np.float32(alpha)
                 if (i - first) % step == 0:
